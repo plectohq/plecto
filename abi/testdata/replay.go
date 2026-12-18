@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -26,6 +27,9 @@ func main() {
 	ready := wire.Frame{Type: wire.Ready}
 	scenarios := []scenario{
 		{name: "valid HELLO, DECLARE and READY", manifest: []wire.Frame{control, ready}},
+		{name: "local READY issued first", manifest: []wire.Frame{control, ready}, localFirst: true},
+		{name: "zero-byte write completion", badWrite: true},
+		{name: "zero local receive slots", badConfig: true},
 		{name: "empty manifest", manifest: []wire.Frame{ready}},
 		{name: "duplicate channel ID", manifest: []wire.Frame{control, declaration(3, "preview", 1024, 4, 512)}, abortAt: "header"},
 		{name: "duplicate channel name", manifest: []wire.Frame{control, declaration(4, "control", 1024, 4, 512)}, abortAt: "body"},
@@ -59,6 +63,9 @@ type scenario struct {
 	abiValue    uint32
 	manifest    []wire.Frame
 	abortAt     string
+	localFirst  bool
+	badWrite    bool
+	badConfig   bool
 }
 
 func replay(nativeRunner string, test scenario) error {
@@ -97,17 +104,91 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	if test.wireOffset != 0 {
 		raw[test.wireOffset] = test.wireByte
 	}
-	var config [abi.ConfigSize]byte
+	const localName = "control"
+	const localChannel = 7
+	local := declaration(localChannel, localName, 1024, 4, 512)
+	config := make([]byte, abi.ConfigSize+abi.ConfigDeclarationSize)
 	binary.LittleEndian.PutUint32(config[abi.ConfigConnectionSlots:], 2)
-	if _, err := input.Write(config[:]); err != nil {
+	binary.LittleEndian.PutUint32(config[abi.ConfigDeclarationCount:], 1)
+	entry := config[abi.ConfigSize:]
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationChannel:], localChannel)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowBytes:], 1024)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowMessages:], 4)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationMessageBytes:], 512)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationNameBytes:], uint32(len(localName)))
+	if test.badConfig {
+		binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowMessages:], 0)
+	}
+	config = append(config, localName...)
+	prefix := binary.LittleEndian.AppendUint32(nil, uint32(len(config)))
+	if _, err := input.Write(append(prefix, config...)); err != nil {
 		return err
+	}
+	if test.badConfig {
+		return expectStatus(output, abi.ErrorConfig)
 	}
 	if err := writeEvent(input, abi.EventAttach, 0, nil, scenario{}); err != nil {
 		return err
 	}
-	header, err := readRequest(output, abi.ActionReadHeader, 12)
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	header, err := request(output, abi.ActionReadHeader, 12)
 	if err != nil {
 		return err
+	}
+	outboundHello, err := wire.HelloFrame().AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	writeOp, err := readWrite(output, outboundHello)
+	if err != nil {
+		return err
+	}
+	if test.badWrite {
+		if err := completeWrite(input, writeOp, 0); err != nil {
+			return err
+		}
+		return expectStatus(output, abi.ErrorBatch)
+	}
+	const partial = 5
+	if err := completeWrite(input, writeOp, partial); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	resumed, err := readWrite(output, outboundHello[partial:])
+	if err != nil {
+		return err
+	}
+	if resumed == writeOp {
+		return fmt.Errorf("partial write reused operation %d", resumed)
+	}
+	if err := completeWrite(input, resumed, uint32(len(outboundHello)-partial)); err != nil {
+		return err
+	}
+	localDeclaration, err := local.AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	localOp, err := readWrite(output, localDeclaration)
+	if err != nil {
+		return err
+	}
+	localReady, err := (wire.Frame{Type: wire.Ready}).AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	var readyOp uint32
+	if test.localFirst {
+		readyOp, err = issueReady(input, output, localOp, uint32(len(localDeclaration)), localReady, false)
+		if err != nil {
+			return err
+		}
 	}
 	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], test); err != nil {
 		return err
@@ -135,7 +216,71 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	if header == body || header == next || body == next {
 		return fmt.Errorf("operation IDs were reused across reads: %d, %d, %d", header, body, next)
 	}
-	return exchangeManifest(input, output, next, test)
+	if err := exchangeManifest(input, output, next, test); err != nil {
+		return err
+	}
+	if test.abortAt != "" {
+		return nil
+	}
+	if !test.localFirst {
+		readyOp, err = issueReady(input, output, localOp, uint32(len(localDeclaration)), localReady, true)
+		if err != nil {
+			return err
+		}
+	}
+	if err := completeWrite(input, readyOp, uint32(len(localReady))); err != nil {
+		return err
+	}
+	return expectStatus(output, 0)
+}
+
+func issueReady(input io.Writer, output io.Reader, operation, size uint32, ready []byte, remoteReady bool) (uint32, error) {
+	if err := completeWrite(input, operation, size); err != nil {
+		return 0, err
+	}
+	count := int32(1)
+	if remoteReady {
+		count++
+	}
+	if err := expectStatus(output, count); err != nil {
+		return 0, err
+	}
+	readyOp, err := readWrite(output, ready)
+	if err != nil {
+		return 0, err
+	}
+	if remoteReady {
+		if err := signal(output, abi.ActionPeerReady); err != nil {
+			return 0, err
+		}
+	}
+	return readyOp, nil
+}
+
+func completeWrite(input io.Writer, operation, written uint32) error {
+	payload := binary.LittleEndian.AppendUint32(nil, written)
+	return writeEvent(input, abi.EventWriteComplete, operation, payload, scenario{})
+}
+
+func readWrite(output io.Reader, expected []byte) (uint32, error) {
+	var record [abi.RecordSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return 0, err
+	}
+	kind := binary.LittleEndian.Uint32(record[abi.RecordKind:])
+	operation := binary.LittleEndian.Uint32(record[abi.RecordOperationID:])
+	size := binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:])
+	if kind != abi.ActionWriteFrame || operation == 0 || size != uint32(len(expected)) {
+		return 0, fmt.Errorf("unexpected frame write kind %d, operation %d, size %d", kind, operation, size)
+	}
+	var payload [abi.ActionWriteFrameMaxPayloadBytes]byte
+	if _, err := io.ReadFull(output, payload[:size]); err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(payload[:size], expected) {
+		return 0, fmt.Errorf("local wire bytes %x, want %x", payload[:size], expected)
+	}
+	return operation, nil
 }
 
 func declaration(channel uint32, name string, windowBytes, slots, messageBytes uint32) wire.Frame {
@@ -159,7 +304,16 @@ func exchangeManifest(input io.Writer, output io.Reader, header uint32, test sce
 			return readSignal(output, abi.ActionAbortStream)
 		}
 		if frame.Type == wire.Ready {
-			return readSignal(output, abi.ActionRemoteReady)
+			if !test.localFirst {
+				return readSignal(output, abi.ActionRemoteReady)
+			}
+			if err := expectStatus(output, 2); err != nil {
+				return err
+			}
+			if err := signal(output, abi.ActionRemoteReady); err != nil {
+				return err
+			}
+			return signal(output, abi.ActionPeerReady)
 		}
 
 		operation, err := readRequest(output, abi.ActionReadDeclaration, uint32(len(frame.Body)))
@@ -209,6 +363,10 @@ func readSignal(output io.Reader, kind uint32) error {
 	if err := expectStatus(output, 1); err != nil {
 		return err
 	}
+	return signal(output, kind)
+}
+
+func signal(output io.Reader, kind uint32) error {
 	var record [abi.RecordSize]byte
 	if _, err := io.ReadFull(output, record[:]); err != nil {
 		return err
@@ -227,6 +385,10 @@ func readRequest(output io.Reader, kind, wanted uint32) (uint32, error) {
 	if err := expectStatus(output, 1); err != nil {
 		return 0, err
 	}
+	return request(output, kind, wanted)
+}
+
+func request(output io.Reader, kind, wanted uint32) (uint32, error) {
 	var record [abi.RecordSize]byte
 	if _, err := io.ReadFull(output, record[:]); err != nil {
 		return 0, err

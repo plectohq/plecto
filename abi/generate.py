@@ -22,8 +22,10 @@ def layout(schema):
         "wire_header_bytes": schema["wire_header_bytes"],
         "max_connections": schema["max_connections"],
         "batch_slots": schema["batch_slots"],
+        "actions_per_event": schema["actions_per_event"],
     }
     add_layout(constants, "config", schema["config_fields"], scalar_bytes)
+    add_layout(constants, "config_declaration", schema["config_declaration_fields"], scalar_bytes)
     add_layout(constants, "record", schema["record_fields"], scalar_bytes)
 
     end = 0
@@ -40,11 +42,13 @@ def layout(schema):
         constants[f"capacity_{name}"] = capacity
     constants["memory_size"] = end
 
-    for key in ("events", "actions"):
-        if constants[f"capacity_{key}"] != constants["record_size"] * constants["batch_slots"]:
-            raise ValueError(f"{key} capacity does not hold the configured batch")
-    if constants["capacity_config"] != constants["config_size"]:
-        raise ValueError("config capacity disagrees with config fields")
+    record_batch = constants["record_size"] * constants["batch_slots"]
+    if constants["capacity_events"] != record_batch:
+        raise ValueError("events capacity does not hold the configured batch")
+    if constants["capacity_actions"] != record_batch * constants["actions_per_event"]:
+        raise ValueError("actions capacity does not hold the configured batch")
+    if constants["capacity_config"] < constants["config_size"]:
+        raise ValueError("config capacity does not hold its fixed header")
 
     for namespace in ("event", "action"):
         seen = set()

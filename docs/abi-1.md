@@ -29,3 +29,13 @@ After HELLO the core accepts DECLARE frames and one READY. Each DECLARE header r
 The core records the credit limits and case-sensitive channel name by remote receive ID. Invalid limits,
 names, duplicate IDs or duplicate names abort that connection. READY emits the remote manifest completion
 signal. Connection readiness also requires issuing local READY.
+
+Local configuration starts with the connection slot limit and declaration count as ABI words.
+Each declaration has its channel ID, byte window, slot window, message limit and name byte length,
+then the unpadded ASCII name. The core validates the entire configuration before it accepts an ATTACH.
+
+ATTACH emits the initial header read and the local HELLO write. A write action carries the remaining
+wire bytes of one frame. The host reports a positive completion count with the action's operation ID.
+The core resumes any partial write before it issues the next DECLARE or READY. It emits peer readiness
+once, after local READY is issued and remote READY is received. An outstanding completion of the local
+READY write does not delay the readiness action.

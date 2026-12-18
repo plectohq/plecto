@@ -6,21 +6,52 @@
   "max_connections": 64,
   "batch_slots": 16,
   "regions": [
-    {"name": "config", "id": 1, "offset": 16, "capacity": 4},
-    {"name": "events", "id": 2, "offset": 32, "capacity": 512},
-    {"name": "input_metadata", "id": 3, "offset": 544, "capacity": 256},
-    {"name": "actions", "id": 4, "offset": 800, "capacity": 512},
-    {"name": "output_metadata", "id": 5, "offset": 1312, "capacity": 256}
+    {
+      "name": "config",
+      "id": 1,
+      "offset": 16,
+      "capacity": 9480
+    },
+    {
+      "name": "events",
+      "id": 2,
+      "offset": 9504,
+      "capacity": 512
+    },
+    {
+      "name": "input_metadata",
+      "id": 3,
+      "offset": 10016,
+      "capacity": 256
+    },
+    {
+      "name": "actions",
+      "id": 4,
+      "offset": 10272,
+      "capacity": 1024
+    },
+    {
+      "name": "output_metadata",
+      "id": 5,
+      "offset": 11296,
+      "capacity": 4864
+    }
   ],
-  "config_fields": ["connection_slots"],
-  "record_fields": [
-    "kind", "flags", "operation_id", "connection_slot", "generation", "local_channel_id",
-    "metadata_offset", "metadata_bytes"
-  ],
+  "config_fields": ["connection_slots", "declaration_count"],
+  "record_fields": ["kind", "flags", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
   "errors": [
-    {"name": "state", "value": -1},
-    {"name": "config", "value": -2},
-    {"name": "batch", "value": -3}
+    {
+      "name": "state",
+      "value": -1
+    },
+    {
+      "name": "config",
+      "value": -2
+    },
+    {
+      "name": "batch",
+      "value": -3
+    }
   ],
   "events": [
     {
@@ -42,6 +73,15 @@
       "legal_state": "An outstanding negotiation read matches the slot, generation, operation and size.",
       "ownership": "The host lends the input bytes for this step. Completion retires the read operation.",
       "error": "batch for malformed ABI records; abort_stream for malformed wire negotiation."
+    },
+    {
+      "name": "write_complete",
+      "id": 3,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["written_bytes"],
+      "legal_state": "The write operation matches slot and generation and reports positive progress within the remaining frame.",
+      "ownership": "The host settles the previously borrowed write. A new write resumes a partial frame.",
+      "error": "batch"
     }
   ],
   "actions": [
@@ -89,6 +129,28 @@
       "legal_state": "The remote manifest is complete after receiving READY. Local negotiation is a separate transition.",
       "ownership": "The core keeps the remote manifest for the connection.",
       "error": "A failure in subsequent negotiation aborts the stream."
+    },
+    {
+      "name": "write_frame",
+      "id": 6,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": [],
+      "max_payload_bytes": 152,
+      "payload_encoding": "Wire bytes for the remaining part of one ordered negotiation frame.",
+      "legal_state": "Exactly one local negotiation write is outstanding for this slot.",
+      "ownership": "The host copies or writes the borrowed span before the next call.",
+      "error": "A transport failure aborts the stream."
+    },
+    {
+      "name": "peer_ready",
+      "id": 7,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "Local READY is issued and remote READY has been received.",
+      "ownership": "The core retains the negotiated manifests and reports this transition once.",
+      "error": "A subsequent failure ends readiness."
     }
-  ]
+  ],
+  "actions_per_event": 2,
+  "config_declaration_fields": ["channel", "window_bytes", "window_messages", "message_bytes", "name_bytes"]
 }

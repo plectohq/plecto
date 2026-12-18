@@ -29,12 +29,22 @@ int main(void) {
     const uint8_t *action = memory + region(PLECTO_ABI_REGION_ACTIONS);
     const uint8_t *output = memory + region(PLECTO_ABI_REGION_OUTPUT_METADATA);
 
+    uint8_t size_word[4];
+    if (fread(size_word, 1, sizeof(size_word), stdin) != sizeof(size_word)) {
+        return 1;
+    }
+    uint32_t config_bytes = read_u32(size_word);
     if (abi_version() != PLECTO_ABI_REVISION ||
         capacity(PLECTO_ABI_REGION_EVENTS) < PLECTO_ABI_RECORD_SIZE ||
-        fread(config, 1, PLECTO_ABI_CONFIG_SIZE, stdin) != PLECTO_ABI_CONFIG_SIZE ||
-        init(PLECTO_ABI_CONFIG_SIZE) != 0) {
+        config_bytes > capacity(PLECTO_ABI_REGION_CONFIG) ||
+        fread(config, 1, config_bytes, stdin) != config_bytes) {
         fputs("native runner could not initialize\n", stderr);
         return 1;
+    }
+
+    int32_t initialized = init(config_bytes);
+    if (initialized != 0) {
+        return !write_status(initialized) || fflush(stdout) != 0;
     }
 
     uint32_t now = 0;
@@ -58,19 +68,23 @@ int main(void) {
         if (result < 0) {
             return fflush(stdout) != 0;
         }
-        if (result != 1 || pending() != 0) {
-            fputs("expected one native action and no pending work\n", stderr);
+        if (result > PLECTO_ABI_ACTIONS_PER_EVENT || pending() != 0) {
             return 1;
         }
 
-        uint32_t offset = read_u32(action + PLECTO_ABI_RECORD_METADATA_OFFSET);
-        size = read_u32(action + PLECTO_ABI_RECORD_METADATA_BYTES);
-        uint32_t output_capacity = capacity(PLECTO_ABI_REGION_OUTPUT_METADATA);
-        if (offset > output_capacity || size > output_capacity - offset ||
-            fwrite(action, 1, PLECTO_ABI_RECORD_SIZE, stdout) != PLECTO_ABI_RECORD_SIZE ||
-            fwrite(output + offset, 1, size, stdout) != size ||
-            fflush(stdout) != 0) {
-            fputs("native runner could not write an action\n", stderr);
+        for (int32_t i = 0; i < result; i++) {
+            const uint8_t *record = action + (uint32_t)i * PLECTO_ABI_RECORD_SIZE;
+            uint32_t offset = read_u32(record + PLECTO_ABI_RECORD_METADATA_OFFSET);
+            size = read_u32(record + PLECTO_ABI_RECORD_METADATA_BYTES);
+            uint32_t output_capacity = capacity(PLECTO_ABI_REGION_OUTPUT_METADATA);
+            if (offset > output_capacity || size > output_capacity - offset ||
+                fwrite(record, 1, PLECTO_ABI_RECORD_SIZE, stdout) != PLECTO_ABI_RECORD_SIZE ||
+                fwrite(output + offset, 1, size, stdout) != size) {
+                fputs("native runner could not write an action\n", stderr);
+                return 1;
+            }
+        }
+        if (fflush(stdout) != 0) {
             return 1;
         }
     }

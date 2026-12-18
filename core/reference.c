@@ -3,9 +3,13 @@
 #include <abi_layout.h>
 
 static uint8_t memory[PLECTO_ABI_MEMORY_SIZE];
-enum phase { HELLO_HEADER, HELLO_BODY, MANIFEST_HEADER, DECLARATION_BODY, REMOTE_READY, ABORTED };
+enum phase {
+    HELLO_HEADER, HELLO_BODY, MANIFEST_HEADER, DECLARATION_BODY, REMOTE_READY,
+    DATA_HEADER, DATA_PREFIX, DATA_LENGTHS, DATA_PAYLOAD, ABORTED
+};
 
-enum { MAX_CHANNELS = 64, MAX_NAME = 128, DECLARATION_FIELDS = 12, MAX_DECLARATION = DECLARATION_FIELDS + MAX_NAME };
+enum { MAX_CHANNELS = 64, MAX_NAME = 128, DECLARATION_FIELDS = 12, MAX_DECLARATION = DECLARATION_FIELDS + MAX_NAME,
+       MAX_DATA_BODY = 16384, MAX_PARTS = 64 };
 
 struct declaration {
     uint32_t window_bytes;
@@ -30,7 +34,12 @@ struct connection {
     uint32_t write_offset;
     enum write_phase write_phase;
     uint8_t write_bytes[PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES];
-    uint8_t ready_reported;
+    uint8_t remote_ids[MAX_CHANNELS];
+    uint32_t data_channel;
+    uint32_t data_body;
+    uint32_t part_count;
+    uint32_t part_lengths[MAX_PARTS];
+    uint32_t payload_operation;
 };
 
 static struct connection connections[PLECTO_ABI_MAX_CONNECTIONS];
@@ -195,7 +204,7 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes) {
     return 1;
 }
 
-static void emit(uint32_t kind, uint32_t slot, uint32_t operation, const uint8_t *payload, uint32_t size) {
+static void emit(uint32_t kind, uint32_t slot, uint32_t operation, uint32_t channel, const uint8_t *payload, uint32_t size) {
     uint32_t index = action_count++;
     uint8_t *action = memory + PLECTO_ABI_OFFSET_ACTIONS + index * PLECTO_ABI_RECORD_SIZE;
     uint32_t offset = size == 0 ? 0 : index * PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES;
@@ -209,7 +218,7 @@ static void emit(uint32_t kind, uint32_t slot, uint32_t operation, const uint8_t
     write_u32(action + PLECTO_ABI_RECORD_OPERATION_ID, operation);
     write_u32(action + PLECTO_ABI_RECORD_CONNECTION_SLOT, slot);
     write_u32(action + PLECTO_ABI_RECORD_GENERATION, connections[slot].generation);
-    write_u32(action + PLECTO_ABI_RECORD_LOCAL_CHANNEL_ID, 0);
+    write_u32(action + PLECTO_ABI_RECORD_LOCAL_CHANNEL_ID, channel);
     write_u32(action + PLECTO_ABI_RECORD_METADATA_OFFSET, offset);
     write_u32(action + PLECTO_ABI_RECORD_METADATA_BYTES, size);
 }
@@ -220,15 +229,32 @@ static void emit_read(uint32_t kind, uint32_t slot, uint32_t wanted) {
     write_u32(payload + PLECTO_ABI_ACTION_READ_HEADER_WANTED_BYTES, wanted);
     conn->wanted = wanted;
     conn->operation = ++last_operation;
-    emit(kind, slot, conn->operation, payload, sizeof(payload));
+    emit(kind, slot, conn->operation, 0, payload, sizeof(payload));
 }
+
+static int matching_name(const struct declaration *entry, const uint8_t *name, uint32_t size);
 
 static void maybe_ready(uint32_t slot) {
     struct connection *conn = &connections[slot];
-    if (conn->phase == REMOTE_READY && conn->write_phase >= WRITE_READY && !conn->ready_reported) {
-        conn->ready_reported = 1;
-        emit(PLECTO_ABI_ACTION_PEER_READY, slot, 0, 0, 0);
+    if (conn->phase != REMOTE_READY || conn->write_phase < WRITE_READY) {
+        return;
     }
+
+    for (uint32_t local = 0; local < MAX_CHANNELS; local++) {
+        const struct declaration *entry = &local_manifest[local];
+        if (entry->name_size == 0) {
+            continue;
+        }
+        for (uint32_t remote = 0; remote < MAX_CHANNELS; remote++) {
+            if (matching_name(&conn->manifest[remote], entry->name, entry->name_size)) {
+                conn->remote_ids[local] = (uint8_t)(remote + 1);
+                break;
+            }
+        }
+    }
+    conn->phase = DATA_HEADER;
+    emit(PLECTO_ABI_ACTION_PEER_READY, slot, 0, 0, 0, 0);
+    emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
 }
 
 static uint32_t read_be32(const uint8_t *p) {
@@ -337,7 +363,7 @@ static void build_write(struct connection *conn, uint32_t header, uint32_t chann
 static void emit_write(uint32_t slot) {
     struct connection *conn = &connections[slot];
     conn->write_operation = ++last_operation;
-    emit(PLECTO_ABI_ACTION_WRITE_FRAME, slot, conn->write_operation, conn->write_bytes + conn->write_offset,
+    emit(PLECTO_ABI_ACTION_WRITE_FRAME, slot, conn->write_operation, 0, conn->write_bytes + conn->write_offset,
          conn->write_size - conn->write_offset);
 }
 
@@ -390,7 +416,7 @@ static int manifest_header(uint32_t slot, const uint8_t *header) {
     if (type == 0x504d0300 && channel == 0 && size == 0) {
         conn->phase = REMOTE_READY;
         conn->operation = 0;
-        emit(PLECTO_ABI_ACTION_REMOTE_READY, slot, 0, 0, 0);
+        emit(PLECTO_ABI_ACTION_REMOTE_READY, slot, 0, 0, 0, 0);
         maybe_ready(slot);
         return 1;
     }
@@ -402,6 +428,57 @@ static int manifest_header(uint32_t slot, const uint8_t *header) {
     conn->declaring_channel = channel;
     conn->phase = DECLARATION_BODY;
     emit_read(PLECTO_ABI_ACTION_READ_DECLARATION, slot, size);
+    return 1;
+}
+
+static int data_header(uint32_t slot, const uint8_t *header) {
+    struct connection *conn = &connections[slot];
+    uint32_t channel = read_be32(header + 4);
+    uint32_t size = read_be32(header + 8);
+    if (read_be32(header) != 0x504d0403 || channel == 0 || channel > MAX_CHANNELS ||
+        conn->remote_ids[channel - 1] == 0 || size < 8 || size > MAX_DATA_BODY) {
+        return 0;
+    }
+    conn->data_channel = channel;
+    conn->data_body = size;
+    conn->phase = DATA_PREFIX;
+    emit_read(PLECTO_ABI_ACTION_READ_DATA_METADATA, slot, 4);
+    return 1;
+}
+
+static int data_prefix(uint32_t slot, const uint8_t *prefix) {
+    struct connection *conn = &connections[slot];
+    uint32_t word = read_be32(prefix);
+    uint32_t count = word >> 16;
+    uint32_t length_bytes = count * 4;
+    if ((word & 0xffff) != 0 || count == 0 || count > MAX_PARTS || length_bytes > conn->data_body - 4) {
+        return 0;
+    }
+    conn->part_count = count;
+    conn->phase = DATA_LENGTHS;
+    emit_read(PLECTO_ABI_ACTION_READ_DATA_METADATA, slot, length_bytes);
+    return 1;
+}
+
+static int data_lengths(uint32_t slot, const uint8_t *table) {
+    struct connection *conn = &connections[slot];
+    const struct declaration *channel = &local_manifest[conn->data_channel - 1];
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < conn->part_count; i++) {
+        conn->part_lengths[i] = read_be32(table + 4 * i);
+        total += conn->part_lengths[i];
+    }
+    uint32_t wanted = conn->data_body - 4 - conn->part_count * 4;
+    if (total != wanted || total > channel->message_bytes) {
+        return 0;
+    }
+
+    uint8_t payload[PLECTO_ABI_ACTION_READ_PAYLOAD_SIZE];
+    write_u32(payload + PLECTO_ABI_ACTION_READ_PAYLOAD_WANTED_BYTES, wanted);
+    conn->phase = DATA_PAYLOAD;
+    conn->operation = 0;
+    conn->payload_operation = ++last_operation;
+    emit(PLECTO_ABI_ACTION_READ_PAYLOAD, slot, conn->payload_operation, conn->data_channel, payload, sizeof(payload));
     return 1;
 }
 
@@ -436,14 +513,30 @@ static void complete_read(uint32_t slot, const uint8_t *payload) {
             return;
         }
         break;
+    case DATA_HEADER:
+        if (data_header(slot, payload)) {
+            return;
+        }
+        break;
+    case DATA_PREFIX:
+        if (data_prefix(slot, payload)) {
+            return;
+        }
+        break;
+    case DATA_LENGTHS:
+        if (data_lengths(slot, payload)) {
+            return;
+        }
+        break;
     case REMOTE_READY:
+    case DATA_PAYLOAD:
     case ABORTED:
         break;
     }
 
     conn->phase = ABORTED;
     conn->operation = 0;
-    emit(PLECTO_ABI_ACTION_ABORT_STREAM, slot, 0, 0, 0);
+    emit(PLECTO_ABI_ACTION_ABORT_STREAM, slot, 0, 0, 0, 0);
 }
 
 static void apply(uint32_t index) {
@@ -467,17 +560,22 @@ static void apply(uint32_t index) {
 _Static_assert(PLECTO_ABI_BATCH_SLOTS * PLECTO_ABI_ACTIONS_PER_EVENT *
                PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES <= PLECTO_ABI_CAPACITY_OUTPUT_METADATA,
                "there must be room for the worst case action batch");
-_Static_assert(PLECTO_ABI_ACTIONS_PER_EVENT == 2, "attach and readiness can each emit two actions");
+_Static_assert(PLECTO_ABI_ACTIONS_PER_EVENT == 3, "readiness can emit three actions");
 _Static_assert(PLECTO_ABI_WIRE_HEADER_BYTES + MAX_DECLARATION <= PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES,
                "a declaration must fit a frame write");
 _Static_assert(PLECTO_ABI_ACTION_READ_HEADER_SIZE == PLECTO_ABI_ACTION_READ_HELLO_SIZE &&
                PLECTO_ABI_ACTION_READ_HEADER_WANTED_BYTES == PLECTO_ABI_ACTION_READ_HELLO_WANTED_BYTES &&
                PLECTO_ABI_ACTION_READ_HEADER_SIZE == PLECTO_ABI_ACTION_READ_DECLARATION_SIZE &&
-               PLECTO_ABI_ACTION_READ_HEADER_WANTED_BYTES == PLECTO_ABI_ACTION_READ_DECLARATION_WANTED_BYTES,
+               PLECTO_ABI_ACTION_READ_HEADER_WANTED_BYTES == PLECTO_ABI_ACTION_READ_DECLARATION_WANTED_BYTES &&
+               PLECTO_ABI_ACTION_READ_HEADER_SIZE == PLECTO_ABI_ACTION_READ_DATA_METADATA_SIZE &&
+               PLECTO_ABI_ACTION_READ_HEADER_WANTED_BYTES == PLECTO_ABI_ACTION_READ_DATA_METADATA_WANTED_BYTES,
                "metadata read actions share one layout");
 _Static_assert(MAX_DECLARATION <= PLECTO_ABI_EVENT_METADATA_READ_MAX_PAYLOAD_BYTES &&
                MAX_DECLARATION <= PLECTO_ABI_CAPACITY_INPUT_METADATA,
                "metadata read must fit a declaration");
+_Static_assert(MAX_PARTS * 4 <= PLECTO_ABI_EVENT_METADATA_READ_MAX_PAYLOAD_BYTES &&
+               MAX_PARTS * 4 <= PLECTO_ABI_CAPACITY_INPUT_METADATA,
+               "metadata read must fit a complete length table");
 
 int32_t step(uint32_t event_count, uint32_t metadata_bytes, uint32_t now_lo, uint32_t now_hi) {
     if (state != ACTIVE) {

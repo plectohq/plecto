@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 
 	"github.com/plectohq/plecto/internal/abi"
 	"github.com/plectohq/plecto/internal/wire"
@@ -26,7 +27,18 @@ func main() {
 	control := declaration(3, "control", 1024, 4, 512)
 	ready := wire.Frame{Type: wire.Ready}
 	scenarios := []scenario{
-		{name: "valid HELLO, DECLARE and READY", manifest: []wire.Frame{control, ready}},
+		{name: "valid HELLO, DECLARE, READY and multipart DATA", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi"}},
+		{name: "all-empty DATA", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{0, 0}}},
+		{name: "unmatched local channel", manifest: []wire.Frame{declaration(3, "preview", 1024, 4, 512), ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", abort: "header"}},
+		{name: "zero part count", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{payload: "junk", abort: "prefix"}},
+		{name: "wide part-length overflow", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{0xffffffff, 3}, payload: "hi", abort: "table"}},
+		{name: "message exceeds local limit", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{513}, payload: strings.Repeat("x", 513), abort: "table"}},
 		{name: "local READY issued first", manifest: []wire.Frame{control, ready}, localFirst: true},
 		{name: "zero-byte write completion", badWrite: true},
 		{name: "zero local receive slots", badConfig: true},
@@ -66,6 +78,13 @@ type scenario struct {
 	localFirst  bool
 	badWrite    bool
 	badConfig   bool
+	data        *dataScenario
+}
+
+type dataScenario struct {
+	lengths []uint32
+	payload string
+	abort   string
 }
 
 func replay(nativeRunner string, test scenario) error {
@@ -185,7 +204,7 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	}
 	var readyOp uint32
 	if test.localFirst {
-		readyOp, err = issueReady(input, output, localOp, uint32(len(localDeclaration)), localReady, false)
+		readyOp, _, err = issueReady(input, output, localOp, uint32(len(localDeclaration)), localReady, false)
 		if err != nil {
 			return err
 		}
@@ -216,15 +235,21 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	if header == body || header == next || body == next {
 		return fmt.Errorf("operation IDs were reused across reads: %d, %d, %d", header, body, next)
 	}
-	if err := exchangeManifest(input, output, next, test); err != nil {
+	dataOp, err := exchangeManifest(input, output, next, test)
+	if err != nil {
 		return err
 	}
 	if test.abortAt != "" {
 		return nil
 	}
 	if !test.localFirst {
-		readyOp, err = issueReady(input, output, localOp, uint32(len(localDeclaration)), localReady, true)
+		readyOp, dataOp, err = issueReady(input, output, localOp, uint32(len(localDeclaration)), localReady, true)
 		if err != nil {
+			return err
+		}
+	}
+	if test.data != nil {
+		if err := exchangeData(input, output, dataOp, localChannel, *test.data); err != nil {
 			return err
 		}
 	}
@@ -234,27 +259,94 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	return expectStatus(output, 0)
 }
 
-func issueReady(input io.Writer, output io.Reader, operation, size uint32, ready []byte, remoteReady bool) (uint32, error) {
+func issueReady(input io.Writer, output io.Reader, operation, size uint32, ready []byte, remoteReady bool) (uint32, uint32, error) {
 	if err := completeWrite(input, operation, size); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	count := int32(1)
 	if remoteReady {
-		count++
+		count = 3
 	}
 	if err := expectStatus(output, count); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	readyOp, err := readWrite(output, ready)
+	if err != nil || !remoteReady {
+		return readyOp, 0, err
+	}
+	if err := signal(output, abi.ActionPeerReady); err != nil {
+		return 0, 0, err
+	}
+	dataOp, err := request(output, abi.ActionReadHeader, 12)
+	return readyOp, dataOp, err
+}
+
+func exchangeData(input io.Writer, output io.Reader, header, channel uint32, test dataScenario) error {
+	body := binary.BigEndian.AppendUint16(nil, uint16(len(test.lengths)))
+	body = binary.BigEndian.AppendUint16(body, 0)
+	for _, length := range test.lengths {
+		body = binary.BigEndian.AppendUint32(body, length)
+	}
+	body = append(body, test.payload...)
+	raw, err := (wire.Frame{Type: wire.Data, Flags: wire.First | wire.Last, Channel: channel, Body: body}).AppendTo(nil)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	if remoteReady {
-		if err := signal(output, abi.ActionPeerReady); err != nil {
-			return 0, err
-		}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return err
 	}
-	return readyOp, nil
+	if test.abort == "header" {
+		return readSignal(output, abi.ActionAbortStream)
+	}
+	prefix, err := readRequest(output, abi.ActionReadDataMetadata, 4)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, prefix, raw[12:16], scenario{}); err != nil {
+		return err
+	}
+	if test.abort == "prefix" {
+		return readSignal(output, abi.ActionAbortStream)
+	}
+	lengthBytes := 4 * len(test.lengths)
+	table, err := readRequest(output, abi.ActionReadDataMetadata, uint32(lengthBytes))
+	if err != nil {
+		return err
+	}
+	payloadStart := 16 + lengthBytes
+	if err := writeEvent(input, abi.EventMetadataRead, table, raw[16:payloadStart], scenario{}); err != nil {
+		return err
+	}
+	if test.abort == "table" {
+		return readSignal(output, abi.ActionAbortStream)
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	var record [abi.RecordSize]byte
+	var span [abi.ActionReadPayloadSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return err
+	}
+	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != abi.ActionReadPayload ||
+		binary.LittleEndian.Uint32(record[abi.RecordLocalChannelID:]) != channel ||
+		binary.LittleEndian.Uint32(record[abi.RecordOperationID:]) == 0 ||
+		binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:]) != uint32(len(span)) {
+		return fmt.Errorf("unexpected payload request record: %x", record)
+	}
+	if _, err := io.ReadFull(output, span[:]); err != nil {
+		return err
+	}
+	wanted := binary.LittleEndian.Uint32(span[abi.ActionReadPayloadWantedBytes:])
+	if wanted > 512 || int(wanted) != len(raw[payloadStart:]) {
+		return fmt.Errorf("payload request wants %d bytes, producer has %d", wanted, len(raw[payloadStart:]))
+	}
+	host := make([]byte, wanted)
+	copy(host, raw[payloadStart:])
+	if string(host) != test.payload {
+		return fmt.Errorf("host read %d unexpected payload bytes", len(host))
+	}
+	return nil
 }
 
 func completeWrite(input io.Writer, operation, written uint32) error {
@@ -290,48 +382,51 @@ func declaration(channel uint32, name string, windowBytes, slots, messageBytes u
 	return wire.Frame{Type: wire.Declare, Channel: channel, Body: append(body, name...)}
 }
 
-func exchangeManifest(input io.Writer, output io.Reader, header uint32, test scenario) error {
+func exchangeManifest(input io.Writer, output io.Reader, header uint32, test scenario) (uint32, error) {
 	for i, frame := range test.manifest {
 		raw, err := frame.AppendTo(nil)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
-			return err
+			return 0, err
 		}
 		last := i == len(test.manifest)-1
 		if last && test.abortAt == "header" {
-			return readSignal(output, abi.ActionAbortStream)
+			return 0, readSignal(output, abi.ActionAbortStream)
 		}
 		if frame.Type == wire.Ready {
 			if !test.localFirst {
-				return readSignal(output, abi.ActionRemoteReady)
+				return 0, readSignal(output, abi.ActionRemoteReady)
 			}
-			if err := expectStatus(output, 2); err != nil {
-				return err
+			if err := expectStatus(output, 3); err != nil {
+				return 0, err
 			}
 			if err := signal(output, abi.ActionRemoteReady); err != nil {
-				return err
+				return 0, err
 			}
-			return signal(output, abi.ActionPeerReady)
+			if err := signal(output, abi.ActionPeerReady); err != nil {
+				return 0, err
+			}
+			return request(output, abi.ActionReadHeader, 12)
 		}
 
 		operation, err := readRequest(output, abi.ActionReadDeclaration, uint32(len(frame.Body)))
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if err := writeEvent(input, abi.EventMetadataRead, operation, raw[12:], scenario{}); err != nil {
-			return err
+			return 0, err
 		}
 		if last && test.abortAt == "body" {
-			return readSignal(output, abi.ActionAbortStream)
+			return 0, readSignal(output, abi.ActionAbortStream)
 		}
 		header, err = readRequest(output, abi.ActionReadHeader, 12)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return fmt.Errorf("scenario reached end of manifest without READY or abort")
+	return 0, fmt.Errorf("scenario reached end of manifest without READY or abort")
 }
 
 func writeEvent(input io.Writer, kind, operation uint32, data []byte, test scenario) error {
@@ -411,7 +506,6 @@ func request(output io.Reader, kind, wanted uint32) (uint32, error) {
 		{"connection slot", record[abi.RecordConnectionSlot:], slot},
 		{"generation", record[abi.RecordGeneration:], generation},
 		{"local channel", record[abi.RecordLocalChannelID:], 0},
-		{"metadata offset", record[abi.RecordMetadataOffset:], 0},
 		{"wanted bytes", metadata[abi.ActionReadHeaderWantedBytes:], wanted},
 	}
 	for _, field := range fields {

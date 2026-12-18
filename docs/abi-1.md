@@ -39,3 +39,10 @@ wire bytes of one frame. The host reports a positive completion count with the a
 The core resumes any partial write before it issues the next DECLARE or READY. It emits peer readiness
 once, after local READY is issued and remote READY is received. An outstanding completion of the local
 READY write does not delay the readiness action.
+
+At peer readiness the core matches the declared channel names. The DATA replay uses different receive IDs
+for the same name. For a single FIRST-and-LAST frame, the core reads the common header, four-byte FIRST
+prefix and bounded part length table through metadata actions. It checks the destination, frame length,
+part count, payload total and local message limit before it issues the payload action. The host allocates
+the requested span and reads the application bytes outside ABI memory. An all-empty message requests zero bytes.
+A subsequent slice will settle payload completion and delivery ownership.

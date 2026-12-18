@@ -34,7 +34,7 @@
       "name": "output_metadata",
       "id": 5,
       "offset": 11808,
-      "capacity": 7296
+      "capacity": 13056
     }
   ],
   "config_fields": ["connection_slots", "declaration_count"],
@@ -81,6 +81,33 @@
       "payload_fields": ["written_bytes"],
       "legal_state": "The write operation matches slot and generation and reports positive progress within the remaining frame.",
       "ownership": "The host settles the previously borrowed write. A new write resumes a partial frame.",
+      "error": "batch"
+    },
+    {
+      "name": "payload_complete",
+      "id": 4,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["buffer_slot", "buffer_generation", "written_bytes"],
+      "legal_state": "A live payload read matches the operation and has written the exact requested bytes.",
+      "ownership": "A successful completion transfers the host buffer to the delivery hold.",
+      "error": "batch"
+    },
+    {
+      "name": "transport_closed",
+      "id": 5,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "A live generation has lost its stream and the host has settled its outstanding I/O.",
+      "ownership": "Application-held deliveries remain owned by the application. The host disposes of incomplete reads.",
+      "error": "batch"
+    },
+    {
+      "name": "delivery_released",
+      "id": 6,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The specified generation still holds the delivery, including after peer loss.",
+      "ownership": "The host performs exactly one release when the core emits release_buffer.",
       "error": "batch"
     }
   ],
@@ -167,8 +194,38 @@
       "legal_state": "The DATA length table and local receive limit permit the entire payload.",
       "ownership": "The host owns the payload destination. Application bytes stay outside the ABI memory.",
       "error": "A transport failure aborts the stream."
+    },
+    {
+      "name": "deliver",
+      "id": 10,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["buffer_slot", "buffer_generation", "payload_bytes", "part_count"],
+      "max_payload_bytes": 272,
+      "payload_encoding": "Four fixed words followed by one u32 length per part.",
+      "legal_state": "A complete multipart message has a live host buffer and a retained delivery operation.",
+      "ownership": "The application may read the host buffer until it releases the delivery.",
+      "error": "An invalid delivery release ends the ABI instance."
+    },
+    {
+      "name": "release_buffer",
+      "id": 11,
+      "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["buffer_slot", "buffer_generation"],
+      "legal_state": "The delivery operation was consumed.",
+      "ownership": "The host must release the exact buffer generation.",
+      "error": "The host treats an invalid buffer handle as a binding error."
+    },
+    {
+      "name": "peer_closed",
+      "id": 12,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The transport has confirmed that operations on the generation are settled.",
+      "ownership": "Application-held deliveries remain valid.",
+      "error": "No new reads or writes may be issued for the generation."
     }
   ],
   "actions_per_event": 3,
-  "config_declaration_fields": ["channel", "window_bytes", "window_messages", "message_bytes", "name_bytes"]
+  "config_declaration_fields": ["channel", "window_bytes", "window_messages", "message_bytes", "name_bytes"],
+  "action_metadata_stride": 272
 }

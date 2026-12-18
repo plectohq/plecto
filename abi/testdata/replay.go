@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/plectohq/plecto/internal/abi"
+	"github.com/plectohq/plecto/internal/buffer"
 	"github.com/plectohq/plecto/internal/wire"
 )
 
@@ -31,6 +32,14 @@ func main() {
 			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi"}},
 		{name: "all-empty DATA", manifest: []wire.Frame{control, ready},
 			data: &dataScenario{lengths: []uint32{0, 0}}},
+		{name: "peer loss with application-held delivery", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", lossAfter: true}},
+		{name: "peer loss before payload completion", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", lossBefore: true}},
+		{name: "stale payload operation", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", stale: true}},
+		{name: "duplicate application release", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", repeatRelease: true}},
 		{name: "unmatched local channel", manifest: []wire.Frame{declaration(3, "preview", 1024, 4, 512), ready},
 			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", abort: "header"}},
 		{name: "zero part count", manifest: []wire.Frame{control, ready},
@@ -82,9 +91,13 @@ type scenario struct {
 }
 
 type dataScenario struct {
-	lengths []uint32
-	payload string
-	abort   string
+	lengths       []uint32
+	payload       string
+	abort         string
+	lossBefore    bool
+	lossAfter     bool
+	stale         bool
+	repeatRelease bool
 }
 
 func replay(nativeRunner string, test scenario) error {
@@ -252,6 +265,9 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		if err := exchangeData(input, output, dataOp, localChannel, *test.data); err != nil {
 			return err
 		}
+		if test.data.lossBefore || test.data.lossAfter || test.data.stale || test.data.repeatRelease {
+			return nil
+		}
 	}
 	if err := completeWrite(input, readyOp, uint32(len(localReady))); err != nil {
 		return err
@@ -341,10 +357,148 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	if wanted > 512 || int(wanted) != len(raw[payloadStart:]) {
 		return fmt.Errorf("payload request wants %d bytes, producer has %d", wanted, len(raw[payloadStart:]))
 	}
-	host := make([]byte, wanted)
+	operation := binary.LittleEndian.Uint32(record[abi.RecordOperationID:])
+	var ledger buffer.Ledger
+	handle, ok := ledger.Adopt(make([]byte, wanted))
+	if !ok {
+		return fmt.Errorf("host ledger rejected its first payload")
+	}
+	host, ok := ledger.Bytes(handle)
+	if !ok {
+		return fmt.Errorf("host ledger lost the payload before reading it")
+	}
 	copy(host, raw[payloadStart:])
-	if string(host) != test.payload {
-		return fmt.Errorf("host read %d unexpected payload bytes", len(host))
+
+	if test.lossBefore {
+		if err := closePeer(input, output); err != nil {
+			return err
+		}
+		if !ledger.Release(handle) {
+			return fmt.Errorf("host could not retire its canceled read")
+		}
+	}
+	if test.stale {
+		operation++
+	}
+	var completion [abi.EventPayloadCompleteSize]byte
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferSlot:], handle.Slot)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferGeneration:], handle.Generation)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteWrittenBytes:], wanted)
+	if err := writeEvent(input, abi.EventPayloadComplete, operation, completion[:], scenario{}); err != nil {
+		return err
+	}
+	if test.lossBefore || test.stale {
+		if test.stale && !ledger.Release(handle) {
+			return fmt.Errorf("host could not retire the rejected buffer")
+		}
+		return expectStatus(output, abi.ErrorBatch)
+	}
+	delivery, err := readDelivery(output, handle, wanted, channel, test.lengths)
+	if err != nil {
+		return err
+	}
+	if test.lossAfter {
+		if err := closePeer(input, output); err != nil {
+			return err
+		}
+	}
+	host, ok = ledger.Bytes(handle)
+	if !ok || string(host) != test.payload {
+		return fmt.Errorf("application buffer expired before release")
+	}
+	if err := writeEvent(input, abi.EventDeliveryReleased, delivery, nil, scenario{}); err != nil {
+		return err
+	}
+	if err := releaseBuffer(output, &ledger, handle, test.lossAfter); err != nil {
+		return err
+	}
+	if _, ok := ledger.Bytes(handle); ok || ledger.Release(handle) {
+		return fmt.Errorf("released host buffer is still live")
+	}
+	replacement, ok := ledger.Adopt(nil)
+	if !ok || replacement.Slot != handle.Slot || replacement.Generation == handle.Generation ||
+		ledger.Release(handle) || !ledger.Release(replacement) {
+		return fmt.Errorf("ledger did not protect a reused slot from a stale handle")
+	}
+	if !test.repeatRelease {
+		return nil
+	}
+	if err := writeEvent(input, abi.EventDeliveryReleased, delivery, nil, scenario{}); err != nil {
+		return err
+	}
+	return expectStatus(output, abi.ErrorBatch)
+}
+
+func closePeer(input io.Writer, output io.Reader) error {
+	if err := writeEvent(input, abi.EventTransportClosed, 0, nil, scenario{}); err != nil {
+		return err
+	}
+	return readSignal(output, abi.ActionPeerClosed)
+}
+
+func readDelivery(output io.Reader, handle buffer.Handle, wanted, channel uint32, lengths []uint32) (uint32, error) {
+	if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	var record [abi.RecordSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return 0, err
+	}
+	operation := binary.LittleEndian.Uint32(record[abi.RecordOperationID:])
+	size := binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:])
+	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != abi.ActionDeliver ||
+		binary.LittleEndian.Uint32(record[abi.RecordLocalChannelID:]) != channel ||
+		operation == 0 || size != uint32(abi.ActionDeliverSize+4*len(lengths)) {
+		return 0, fmt.Errorf("unexpected delivery record: %x", record)
+	}
+	var metadata [abi.ActionDeliverMaxPayloadBytes]byte
+	if _, err := io.ReadFull(output, metadata[:size]); err != nil {
+		return 0, err
+	}
+	if binary.LittleEndian.Uint32(metadata[abi.ActionDeliverBufferSlot:]) != handle.Slot ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionDeliverBufferGeneration:]) != handle.Generation ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionDeliverPayloadBytes:]) != wanted ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionDeliverPartCount:]) != uint32(len(lengths)) {
+		return 0, fmt.Errorf("unexpected delivery ownership or size")
+	}
+	for i, want := range lengths {
+		if got := binary.LittleEndian.Uint32(metadata[abi.ActionDeliverSize+4*i:]); got != want {
+			return 0, fmt.Errorf("delivery part %d length %d, want %d", i, got, want)
+		}
+	}
+	return operation, nil
+}
+
+func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Handle, closed bool) error {
+	count := int32(2)
+	if closed {
+		count = 1
+	}
+	if err := expectStatus(output, count); err != nil {
+		return err
+	}
+	var record [abi.RecordSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return err
+	}
+	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != abi.ActionReleaseBuffer ||
+		binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:]) != abi.ActionReleaseBufferSize {
+		return fmt.Errorf("unexpected buffer release: %x", record)
+	}
+	var metadata [abi.ActionReleaseBufferSize]byte
+	if _, err := io.ReadFull(output, metadata[:]); err != nil {
+		return err
+	}
+	handle := buffer.Handle{
+		Slot:       binary.LittleEndian.Uint32(metadata[abi.ActionReleaseBufferBufferSlot:]),
+		Generation: binary.LittleEndian.Uint32(metadata[abi.ActionReleaseBufferBufferGeneration:]),
+	}
+	if handle != expected || !ledger.Release(handle) {
+		return fmt.Errorf("buffer release refers to the wrong or expired generation")
+	}
+	if !closed {
+		_, err := request(output, abi.ActionReadHeader, 12)
+		return err
 	}
 	return nil
 }

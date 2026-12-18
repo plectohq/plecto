@@ -45,4 +45,11 @@ for the same name. For a single FIRST-and-LAST frame, the core reads the common 
 prefix and bounded part length table through metadata actions. It checks the destination, frame length,
 part count, payload total and local message limit before it issues the payload action. The host allocates
 the requested span and reads the application bytes outside ABI memory. An all-empty message requests zero bytes.
-A subsequent slice will settle payload completion and delivery ownership.
+The host reports payload completion using the pending operation and a generation-checked buffer handle.
+The resulting delivery contains that handle, the total byte count and the ordered part lengths. The core
+pauses new DATA reads on the connection while this delivery is outstanding. Release consumes the delivery
+operation once, emits the corresponding buffer release and resumes reads on an open connection.
+
+A transport-closed event confirms that the host has settled its stream operations. The host discards
+buffers for canceled payload reads. A completed delivery remains readable after peer loss and can be
+released by its original operation. Release after closure returns the buffer without scheduling a read.

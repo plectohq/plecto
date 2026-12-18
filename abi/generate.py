@@ -23,6 +23,7 @@ def layout(schema):
         "max_connections": schema["max_connections"],
         "batch_slots": schema["batch_slots"],
         "actions_per_event": schema["actions_per_event"],
+        "action_metadata_stride": schema["action_metadata_stride"],
     }
     add_layout(constants, "config", schema["config_fields"], scalar_bytes)
     add_layout(constants, "config_declaration", schema["config_declaration_fields"], scalar_bytes)

@@ -5,7 +5,7 @@
 static uint8_t memory[PLECTO_ABI_MEMORY_SIZE];
 enum phase {
     HELLO_HEADER, HELLO_BODY, MANIFEST_HEADER, DECLARATION_BODY, REMOTE_READY,
-    DATA_HEADER, DATA_PREFIX, DATA_LENGTHS, DATA_PAYLOAD, ABORTED
+    DATA_HEADER, DATA_PREFIX, DATA_LENGTHS, DATA_PAYLOAD, DATA_DELIVERED, ABORTED, CLOSED
 };
 
 enum { MAX_CHANNELS = 64, MAX_NAME = 128, DECLARATION_FIELDS = 12, MAX_DECLARATION = DECLARATION_FIELDS + MAX_NAME,
@@ -40,6 +40,10 @@ struct connection {
     uint32_t part_count;
     uint32_t part_lengths[MAX_PARTS];
     uint32_t payload_operation;
+    uint32_t payload_size;
+    uint32_t buffer_slot;
+    uint32_t buffer_generation;
+    uint32_t delivery_operation;
 };
 
 static struct connection connections[PLECTO_ABI_MAX_CONNECTIONS];
@@ -144,6 +148,27 @@ static int valid_write(const struct connection *conn, const uint8_t *event, uint
     return written != 0 && written <= conn->write_size - conn->write_offset;
 }
 
+static int valid_payload(const struct connection *conn, const uint8_t *event, uint32_t metadata_bytes) {
+    uint32_t offset = record_word(event, PLECTO_ABI_RECORD_METADATA_OFFSET);
+    if (conn->phase != DATA_PAYLOAD || conn->payload_operation == 0 ||
+        record_word(event, PLECTO_ABI_RECORD_OPERATION_ID) != conn->payload_operation ||
+        record_word(event, PLECTO_ABI_RECORD_GENERATION) != conn->generation ||
+        record_word(event, PLECTO_ABI_RECORD_METADATA_BYTES) != PLECTO_ABI_EVENT_PAYLOAD_COMPLETE_SIZE ||
+        offset > metadata_bytes || PLECTO_ABI_EVENT_PAYLOAD_COMPLETE_SIZE > metadata_bytes - offset) {
+        return 0;
+    }
+    const uint8_t *payload = input_bytes(event);
+    return read_u32(payload + PLECTO_ABI_EVENT_PAYLOAD_COMPLETE_WRITTEN_BYTES) == conn->payload_size &&
+           read_u32(payload + PLECTO_ABI_EVENT_PAYLOAD_COMPLETE_BUFFER_GENERATION) != 0;
+}
+
+static int valid_signal(const struct connection *conn, const uint8_t *event, uint32_t operation) {
+    return conn->generation != 0 && record_word(event, PLECTO_ABI_RECORD_GENERATION) == conn->generation &&
+           record_word(event, PLECTO_ABI_RECORD_OPERATION_ID) == operation &&
+           record_word(event, PLECTO_ABI_RECORD_METADATA_BYTES) == 0 &&
+           record_word(event, PLECTO_ABI_RECORD_METADATA_OFFSET) == 0;
+}
+
 static int overlaps_prior(uint32_t index, const uint8_t *event) {
     uint32_t start = record_word(event, PLECTO_ABI_RECORD_METADATA_OFFSET);
     uint32_t end = start + record_word(event, PLECTO_ABI_RECORD_METADATA_BYTES);
@@ -162,6 +187,7 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes) {
     _Static_assert(PLECTO_ABI_MAX_CONNECTIONS <= 64, "batch tracking uses one bit per connection");
     uint64_t seen_read = 0;
     uint64_t seen_write = 0;
+    uint64_t seen_close = 0;
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *event = event_at(i);
         uint32_t slot = record_word(event, PLECTO_ABI_RECORD_CONNECTION_SLOT);
@@ -172,8 +198,14 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes) {
         uint64_t bit = (uint64_t)1 << slot;
         uint32_t kind = record_word(event, PLECTO_ABI_RECORD_KIND);
         uint64_t *seen = kind == PLECTO_ABI_EVENT_WRITE_COMPLETE ? &seen_write : &seen_read;
-        if (*seen & bit) {
+        if ((*seen | seen_close) & bit) {
             return 0;
+        }
+        if (kind == PLECTO_ABI_EVENT_TRANSPORT_CLOSED) {
+            if (seen_write & bit) {
+                return 0;
+            }
+            seen_close |= bit;
         }
         *seen |= bit;
 
@@ -197,6 +229,21 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes) {
                 return 0;
             }
             break;
+        case PLECTO_ABI_EVENT_PAYLOAD_COMPLETE:
+            if (!valid_payload(conn, event, metadata_bytes) || overlaps_prior(i, event)) {
+                return 0;
+            }
+            break;
+        case PLECTO_ABI_EVENT_DELIVERY_RELEASED:
+            if (conn->delivery_operation == 0 || !valid_signal(conn, event, conn->delivery_operation)) {
+                return 0;
+            }
+            break;
+        case PLECTO_ABI_EVENT_TRANSPORT_CLOSED:
+            if (conn->phase == CLOSED || !valid_signal(conn, event, 0)) {
+                return 0;
+            }
+            break;
         default:
             return 0;
         }
@@ -207,7 +254,7 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes) {
 static void emit(uint32_t kind, uint32_t slot, uint32_t operation, uint32_t channel, const uint8_t *payload, uint32_t size) {
     uint32_t index = action_count++;
     uint8_t *action = memory + PLECTO_ABI_OFFSET_ACTIONS + index * PLECTO_ABI_RECORD_SIZE;
-    uint32_t offset = size == 0 ? 0 : index * PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES;
+    uint32_t offset = size == 0 ? 0 : index * PLECTO_ABI_ACTION_METADATA_STRIDE;
     uint8_t *output = memory + PLECTO_ABI_OFFSET_OUTPUT_METADATA + offset;
     for (uint32_t i = 0; i < size; i++) {
         output[i] = payload[i];
@@ -478,6 +525,7 @@ static int data_lengths(uint32_t slot, const uint8_t *table) {
     conn->phase = DATA_PAYLOAD;
     conn->operation = 0;
     conn->payload_operation = ++last_operation;
+    conn->payload_size = wanted;
     emit(PLECTO_ABI_ACTION_READ_PAYLOAD, slot, conn->payload_operation, conn->data_channel, payload, sizeof(payload));
     return 1;
 }
@@ -530,7 +578,9 @@ static void complete_read(uint32_t slot, const uint8_t *payload) {
         break;
     case REMOTE_READY:
     case DATA_PAYLOAD:
+    case DATA_DELIVERED:
     case ABORTED:
+    case CLOSED:
         break;
     }
 
@@ -539,10 +589,54 @@ static void complete_read(uint32_t slot, const uint8_t *payload) {
     emit(PLECTO_ABI_ACTION_ABORT_STREAM, slot, 0, 0, 0, 0);
 }
 
+static void complete_payload(uint32_t slot, const uint8_t *payload) {
+    struct connection *conn = &connections[slot];
+    conn->buffer_slot = read_u32(payload + PLECTO_ABI_EVENT_PAYLOAD_COMPLETE_BUFFER_SLOT);
+    conn->buffer_generation = read_u32(payload + PLECTO_ABI_EVENT_PAYLOAD_COMPLETE_BUFFER_GENERATION);
+    conn->payload_operation = 0;
+    conn->phase = DATA_DELIVERED;
+    conn->delivery_operation = ++last_operation;
+
+    uint8_t metadata[PLECTO_ABI_ACTION_DELIVER_MAX_PAYLOAD_BYTES];
+    write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_BUFFER_SLOT, conn->buffer_slot);
+    write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_BUFFER_GENERATION, conn->buffer_generation);
+    write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_PAYLOAD_BYTES, conn->payload_size);
+    write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_PART_COUNT, conn->part_count);
+    for (uint32_t i = 0; i < conn->part_count; i++) {
+        write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_SIZE + i * 4, conn->part_lengths[i]);
+    }
+    emit(PLECTO_ABI_ACTION_DELIVER, slot, conn->delivery_operation, conn->data_channel, metadata,
+         PLECTO_ABI_ACTION_DELIVER_SIZE + conn->part_count * 4);
+}
+
+static void release_delivery(uint32_t slot) {
+    struct connection *conn = &connections[slot];
+    uint8_t metadata[PLECTO_ABI_ACTION_RELEASE_BUFFER_SIZE];
+    write_u32(metadata + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_SLOT, conn->buffer_slot);
+    write_u32(metadata + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_GENERATION, conn->buffer_generation);
+    conn->delivery_operation = 0;
+    conn->buffer_generation = 0;
+    emit(PLECTO_ABI_ACTION_RELEASE_BUFFER, slot, 0, 0, metadata, sizeof(metadata));
+    if (conn->phase != CLOSED) {
+        conn->phase = DATA_HEADER;
+        emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
+    }
+}
+
+static void transport_closed(uint32_t slot) {
+    struct connection *conn = &connections[slot];
+    conn->operation = 0;
+    conn->write_operation = 0;
+    conn->payload_operation = 0;
+    conn->phase = CLOSED;
+    emit(PLECTO_ABI_ACTION_PEER_CLOSED, slot, 0, 0, 0, 0);
+}
+
 static void apply(uint32_t index) {
     const uint8_t *event = event_at(index);
     uint32_t slot = record_word(event, PLECTO_ABI_RECORD_CONNECTION_SLOT);
-    if (record_word(event, PLECTO_ABI_RECORD_KIND) == PLECTO_ABI_EVENT_ATTACH) {
+    switch (record_word(event, PLECTO_ABI_RECORD_KIND)) {
+    case PLECTO_ABI_EVENT_ATTACH:
         connections[slot].generation = record_word(event, PLECTO_ABI_RECORD_GENERATION);
         connections[slot].phase = HELLO_HEADER;
         emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
@@ -550,16 +644,33 @@ static void apply(uint32_t index) {
         write_be32(connections[slot].write_bytes + PLECTO_ABI_WIRE_HEADER_BYTES, 1);
         write_be32(connections[slot].write_bytes + PLECTO_ABI_WIRE_HEADER_BYTES + 4, 0);
         emit_write(slot);
-    } else if (record_word(event, PLECTO_ABI_RECORD_KIND) == PLECTO_ABI_EVENT_WRITE_COMPLETE) {
+        break;
+    case PLECTO_ABI_EVENT_WRITE_COMPLETE:
         complete_write(slot, input_bytes(event));
-    } else {
+        break;
+    case PLECTO_ABI_EVENT_METADATA_READ:
         complete_read(slot, input_bytes(event));
+        break;
+    case PLECTO_ABI_EVENT_PAYLOAD_COMPLETE:
+        complete_payload(slot, input_bytes(event));
+        break;
+    case PLECTO_ABI_EVENT_DELIVERY_RELEASED:
+        release_delivery(slot);
+        break;
+    case PLECTO_ABI_EVENT_TRANSPORT_CLOSED:
+        transport_closed(slot);
+        break;
     }
 }
 
 _Static_assert(PLECTO_ABI_BATCH_SLOTS * PLECTO_ABI_ACTIONS_PER_EVENT *
-               PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES <= PLECTO_ABI_CAPACITY_OUTPUT_METADATA,
+               PLECTO_ABI_ACTION_METADATA_STRIDE <= PLECTO_ABI_CAPACITY_OUTPUT_METADATA,
                "there must be room for the worst case action batch");
+_Static_assert(PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES <= PLECTO_ABI_ACTION_METADATA_STRIDE &&
+               PLECTO_ABI_ACTION_DELIVER_MAX_PAYLOAD_BYTES <= PLECTO_ABI_ACTION_METADATA_STRIDE,
+               "all action payloads fit their metadata stride");
+_Static_assert(PLECTO_ABI_ACTION_DELIVER_SIZE + MAX_PARTS * 4 <= PLECTO_ABI_ACTION_DELIVER_MAX_PAYLOAD_BYTES,
+               "delivery metadata must fit all part lengths");
 _Static_assert(PLECTO_ABI_ACTIONS_PER_EVENT == 3, "readiness can emit three actions");
 _Static_assert(PLECTO_ABI_WIRE_HEADER_BYTES + MAX_DECLARATION <= PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES,
                "a declaration must fit a frame write");

@@ -367,3 +367,72 @@ func FuzzDecoder(f *testing.F) {
 		}
 	})
 }
+
+func TestGoldenInboundConsumption(t *testing.T) {
+	gold := golden(t)
+	oneByte := appendFrames(t, nil, firstFrame(bob.ID, wire.Last, []uint32{1}, "x"))
+
+	for _, encoding := range []struct {
+		name string
+		data []byte
+	}{
+		{"whole", gold[3]},
+		{"fragmented", bytes.Join(gold[5:7], nil)},
+	} {
+		for _, limit := range []struct {
+			name  string
+			bytes uint32
+			slots uint32
+		}{
+			{"bytes", 2, 2},
+			{"slots", 4, 1},
+		} {
+			for _, release := range []bool{false, true} {
+				name := encoding.name + "/" + limit.name + "/held"
+				if release {
+					name = encoding.name + "/" + limit.name + "/released"
+				}
+				t.Run(name, func(t *testing.T) {
+					local := bob
+					local.WindowBytes, local.MessageBytes = limit.bytes, limit.bytes
+					local.WindowMessages = limit.slots
+					input := append(handshake(t, alice), encoding.data...)
+					if release {
+						input = append(input, gold[3]...)
+					}
+					input = append(input, oneByte...)
+
+					d := begin(t, bytes.NewReader(input), local)
+					delivery := nextDelivery(t, d)
+					if release {
+						credit, ok := delivery.Release()
+						if !ok || !sameFrame(credit, creditFrame(bob.ID, 2, 1)) {
+							t.Fatalf("release must return exactly two bytes and one slot: %+v", credit)
+						}
+						nextDelivery(t, d)
+					}
+					_, got, err := d.Next()
+					if err == nil || !strings.Contains(err.Error(), "inbound credit") || got != nil {
+						t.Fatalf("extra one-byte FIRST: delivery %t, error %v; want exhausted credit", got != nil, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func nextDelivery(t *testing.T, d *wire.Decoder) *wire.Delivery {
+	t.Helper()
+	_, delivery, err := d.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delivery != nil {
+		return delivery
+	}
+	_, delivery, err = d.Next()
+	if err != nil || delivery == nil {
+		t.Fatalf("expected delivery on the second fragment, got delivery %t, error %v", delivery != nil, err)
+	}
+	return delivery
+}

@@ -23,4 +23,9 @@ The HELLO replay submits metadata-read completions for the outstanding connectio
 The core accepts the exact requested length and rejects overlapping metadata ranges. Its first read is the 12-byte
 wire header. A valid HELLO header requests the 8-byte body. A valid version 0.1 body requests the next wire header.
 A malformed HELLO yields an abort action for that connection. An invalid ABI completion ends the instance with a
-batch error. Handling the frame after HELLO is deferred to the negotiation slice.
+batch error.
+
+After HELLO the core accepts DECLARE frames and one READY. Each DECLARE header requests its bounded body.
+The core records the credit limits and case-sensitive channel name by remote receive ID. Invalid limits,
+names, duplicate IDs or duplicate names abort that connection. READY emits the remote manifest completion
+signal. Connection readiness also requires issuing local READY.

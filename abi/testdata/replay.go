@@ -22,8 +22,17 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: replay NATIVE_RUNNER")
 		os.Exit(2)
 	}
+	control := declaration(3, "control", 1024, 4, 512)
+	ready := wire.Frame{Type: wire.Ready}
 	scenarios := []scenario{
-		{name: "valid HELLO"},
+		{name: "valid HELLO, DECLARE and READY", manifest: []wire.Frame{control, ready}},
+		{name: "empty manifest", manifest: []wire.Frame{ready}},
+		{name: "duplicate channel ID", manifest: []wire.Frame{control, declaration(3, "preview", 1024, 4, 512)}, abortAt: "header"},
+		{name: "duplicate channel name", manifest: []wire.Frame{control, declaration(4, "control", 1024, 4, 512)}, abortAt: "body"},
+		{name: "invalid channel name", manifest: []wire.Frame{declaration(3, "control!", 1024, 4, 512)}, abortAt: "body"},
+		{name: "oversized receive window", manifest: []wire.Frame{declaration(3, "control", (64<<20)+1, 4, 512)}, abortAt: "body"},
+		{name: "oversized message window", manifest: []wire.Frame{declaration(3, "control", 1024, 4097, 512)}, abortAt: "body"},
+		{name: "message larger than window", manifest: []wire.Frame{declaration(3, "control", 1024, 4, 1025)}, abortAt: "body"},
 		{name: "wrong HELLO length", wireOffset: 11, wireByte: 9},
 		{name: "wrong HELLO version", invalidBody: true, wireOffset: 15, wireByte: 2},
 		{name: "nonzero HELLO reserved field", invalidBody: true, wireOffset: 19, wireByte: 1},
@@ -48,6 +57,8 @@ type scenario struct {
 	invalidBody bool
 	abiOffset   int
 	abiValue    uint32
+	manifest    []wire.Frame
+	abortAt     string
 }
 
 func replay(nativeRunner string, test scenario) error {
@@ -105,7 +116,7 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return expectStatus(output, abi.ErrorBatch)
 	}
 	if test.wireOffset != 0 && !test.invalidBody {
-		return readAbort(output)
+		return readSignal(output, abi.ActionAbortStream)
 	}
 	body, err := readRequest(output, abi.ActionReadHello, 8)
 	if err != nil {
@@ -115,7 +126,7 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return err
 	}
 	if test.invalidBody {
-		return readAbort(output)
+		return readSignal(output, abi.ActionAbortStream)
 	}
 	next, err := readRequest(output, abi.ActionReadHeader, 12)
 	if err != nil {
@@ -124,7 +135,49 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	if header == body || header == next || body == next {
 		return fmt.Errorf("operation IDs were reused across reads: %d, %d, %d", header, body, next)
 	}
-	return nil
+	return exchangeManifest(input, output, next, test)
+}
+
+func declaration(channel uint32, name string, windowBytes, slots, messageBytes uint32) wire.Frame {
+	body := binary.BigEndian.AppendUint32(nil, windowBytes)
+	body = binary.BigEndian.AppendUint32(body, slots)
+	body = binary.BigEndian.AppendUint32(body, messageBytes)
+	return wire.Frame{Type: wire.Declare, Channel: channel, Body: append(body, name...)}
+}
+
+func exchangeManifest(input io.Writer, output io.Reader, header uint32, test scenario) error {
+	for i, frame := range test.manifest {
+		raw, err := frame.AppendTo(nil)
+		if err != nil {
+			return err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+			return err
+		}
+		last := i == len(test.manifest)-1
+		if last && test.abortAt == "header" {
+			return readSignal(output, abi.ActionAbortStream)
+		}
+		if frame.Type == wire.Ready {
+			return readSignal(output, abi.ActionRemoteReady)
+		}
+
+		operation, err := readRequest(output, abi.ActionReadDeclaration, uint32(len(frame.Body)))
+		if err != nil {
+			return err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, operation, raw[12:], scenario{}); err != nil {
+			return err
+		}
+		if last && test.abortAt == "body" {
+			return readSignal(output, abi.ActionAbortStream)
+		}
+		header, err = readRequest(output, abi.ActionReadHeader, 12)
+		if err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("scenario reached end of manifest without READY or abort")
 }
 
 func writeEvent(input io.Writer, kind, operation uint32, data []byte, test scenario) error {
@@ -152,7 +205,7 @@ func expectStatus(output io.Reader, want int32) error {
 	return nil
 }
 
-func readAbort(output io.Reader) error {
+func readSignal(output io.Reader, kind uint32) error {
 	if err := expectStatus(output, 1); err != nil {
 		return err
 	}
@@ -161,11 +214,11 @@ func readAbort(output io.Reader) error {
 		return err
 	}
 	var expected [abi.RecordSize]byte
-	binary.LittleEndian.PutUint32(expected[abi.RecordKind:], abi.ActionAbortStream)
+	binary.LittleEndian.PutUint32(expected[abi.RecordKind:], kind)
 	binary.LittleEndian.PutUint32(expected[abi.RecordConnectionSlot:], slot)
 	binary.LittleEndian.PutUint32(expected[abi.RecordGeneration:], generation)
 	if record != expected {
-		return fmt.Errorf("unexpected abort record: %x", record)
+		return fmt.Errorf("unexpected record for action kind %d: %x", kind, record)
 	}
 	return nil
 }

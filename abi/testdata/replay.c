@@ -47,12 +47,19 @@ int main(void) {
         return !write_status(initialized) || fflush(stdout) != 0;
     }
 
-    uint32_t now = 0;
+    uint64_t now = 0;
     for (;;) {
-        size_t count = fread(event, 1, PLECTO_ABI_RECORD_SIZE, stdin);
+        uint8_t time_bytes[8];
+        size_t count = fread(time_bytes, 1, sizeof(time_bytes), stdin);
         if (count == 0 && feof(stdin)) {
             return 0;
         }
+        if (count != sizeof(time_bytes)) {
+            return 1;
+        }
+        uint64_t supplied = (uint64_t)read_u32(time_bytes + 4) << 32 | read_u32(time_bytes);
+        now = supplied == 0 ? now + 1 : supplied;
+        count = fread(event, 1, PLECTO_ABI_RECORD_SIZE, stdin);
         uint32_t size = read_u32(event + PLECTO_ABI_RECORD_METADATA_BYTES);
         if (count != PLECTO_ABI_RECORD_SIZE ||
             size > capacity(PLECTO_ABI_REGION_INPUT_METADATA) ||
@@ -61,7 +68,7 @@ int main(void) {
             return 1;
         }
 
-        int32_t result = step(1, size, ++now, 0);
+        int32_t result = step(1, size, (uint32_t)now, (uint32_t)(now >> 32));
         if (!write_status(result)) {
             return 1;
         }

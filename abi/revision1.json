@@ -10,7 +10,7 @@
       "name": "config",
       "id": 1,
       "offset": 16,
-      "capacity": 9480
+      "capacity": 9484
     },
     {
       "name": "events",
@@ -37,7 +37,7 @@
       "capacity": 13056
     }
   ],
-  "config_fields": ["connection_slots", "declaration_count"],
+  "config_fields": ["connection_slots", "declaration_count", "negotiation_timeout_micros"],
   "record_fields": ["kind", "flags", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
   "errors": [
     {
@@ -109,6 +109,15 @@
       "legal_state": "The specified generation still holds the delivery, including after peer loss.",
       "ownership": "The host performs exactly one release when the core emits release_buffer.",
       "error": "batch"
+    },
+    {
+      "name": "negotiation_expired",
+      "id": 7,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The host timer reached the published monotonic deadline for a live negotiation.",
+      "ownership": "Expiry requests abort. The host must still confirm termination of stream operations.",
+      "error": "Early expiry is a batch error. Expiry after readiness, abort or retirement is ignored."
     }
   ],
   "actions": [
@@ -223,6 +232,15 @@
       "legal_state": "The transport has confirmed that operations on the generation are settled.",
       "ownership": "Application-held deliveries remain valid.",
       "error": "No new reads or writes may be issued for the generation."
+    },
+    {
+      "name": "negotiation_deadline",
+      "id": 13,
+      "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["micros_low", "micros_high"],
+      "legal_state": "An attached connection is negotiating. Ready, abort and closed retire this timer.",
+      "ownership": "The host schedules a callback bound to the slot and generation.",
+      "error": "A later expiry or stream event ends negotiation."
     }
   ],
   "actions_per_event": 3,
@@ -252,6 +270,10 @@
     {
       "name": "protocol",
       "value": 6
+    },
+    {
+      "name": "timeout",
+      "value": 7
     }
   ]
 }

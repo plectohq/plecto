@@ -44,6 +44,8 @@ struct connection {
     uint32_t buffer_slot;
     uint32_t buffer_generation;
     uint32_t delivery_operation;
+    uint64_t negotiation_deadline;
+    uint32_t abort_reason;
 };
 
 static struct connection connections[PLECTO_ABI_MAX_CONNECTIONS];
@@ -51,6 +53,7 @@ static struct declaration local_manifest[MAX_CHANNELS];
 static uint32_t action_count;
 static uint32_t last_operation;
 static uint32_t connection_slots;
+static uint32_t negotiation_timeout;
 static uint64_t previous_time;
 static enum { NEW, ACTIVE, FAILED } state;
 
@@ -212,7 +215,7 @@ static int overlaps_prior(uint32_t index, const uint8_t *event) {
     return 0;
 }
 
-static int valid_events(uint32_t count, uint32_t metadata_bytes) {
+static int valid_events(uint32_t count, uint32_t metadata_bytes, uint64_t now) {
     _Static_assert(PLECTO_ABI_MAX_CONNECTIONS <= 64, "batch tracking uses one bit per connection");
     uint64_t seen_read = 0;
     uint64_t seen_write = 0;
@@ -249,6 +252,7 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes) {
         case PLECTO_ABI_EVENT_ATTACH:
             if ((conn->generation != 0 && (conn->phase != CLOSED || conn->delivery_operation != 0)) ||
                 record_word(event, PLECTO_ABI_RECORD_GENERATION) <= conn->generation ||
+                now > UINT64_MAX - negotiation_timeout ||
                 record_word(event, PLECTO_ABI_RECORD_OPERATION_ID) != 0 ||
                 record_word(event, PLECTO_ABI_RECORD_METADATA_OFFSET) != 0 ||
                 record_word(event, PLECTO_ABI_RECORD_METADATA_BYTES) != PLECTO_ABI_EVENT_ATTACH_SIZE) {
@@ -280,6 +284,17 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes) {
                 return 0;
             }
             break;
+        case PLECTO_ABI_EVENT_NEGOTIATION_EXPIRED: {
+            uint32_t generation = record_word(event, PLECTO_ABI_RECORD_GENERATION);
+            if (generation == 0 || generation > conn->generation ||
+                record_word(event, PLECTO_ABI_RECORD_OPERATION_ID) != 0 ||
+                record_word(event, PLECTO_ABI_RECORD_METADATA_OFFSET) != 0 ||
+                record_word(event, PLECTO_ABI_RECORD_METADATA_BYTES) != 0 ||
+                (generation == conn->generation && now < conn->negotiation_deadline)) {
+                return 0;
+            }
+            break;
+        }
         default:
             return 0;
         }
@@ -336,6 +351,7 @@ static void maybe_ready(uint32_t slot) {
         }
     }
     conn->phase = DATA_HEADER;
+    conn->negotiation_deadline = 0;
     emit(PLECTO_ABI_ACTION_PEER_READY, slot, 0, 0, 0, 0);
     emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
 }
@@ -400,7 +416,8 @@ int32_t init(uint32_t config_bytes) {
     const uint8_t *config = memory + PLECTO_ABI_OFFSET_CONFIG;
     uint32_t slots = read_u32(config + PLECTO_ABI_CONFIG_CONNECTION_SLOTS);
     uint32_t count = read_u32(config + PLECTO_ABI_CONFIG_DECLARATION_COUNT);
-    if (slots == 0 || slots > PLECTO_ABI_MAX_CONNECTIONS || count > MAX_CHANNELS) {
+    uint32_t timeout = read_u32(config + PLECTO_ABI_CONFIG_NEGOTIATION_TIMEOUT_MICROS);
+    if (slots == 0 || slots > PLECTO_ABI_MAX_CONNECTIONS || count > MAX_CHANNELS || timeout == 0) {
         return fail(PLECTO_ABI_ERROR_CONFIG);
     }
     uint32_t cursor = PLECTO_ABI_CONFIG_SIZE;
@@ -424,6 +441,7 @@ int32_t init(uint32_t config_bytes) {
         return fail(PLECTO_ABI_ERROR_CONFIG);
     }
     connection_slots = slots;
+    negotiation_timeout = timeout;
     state = ACTIVE;
     return 0;
 }
@@ -566,6 +584,15 @@ static int data_lengths(uint32_t slot, const uint8_t *table) {
     return 1;
 }
 
+static void abort_stream(uint32_t slot, uint32_t reason) {
+    struct connection *conn = &connections[slot];
+    conn->phase = ABORTED;
+    conn->abort_reason = reason;
+    conn->negotiation_deadline = 0;
+    conn->operation = 0;
+    emit(PLECTO_ABI_ACTION_ABORT_STREAM, slot, 0, 0, 0, 0);
+}
+
 static void complete_read(uint32_t slot, const uint8_t *payload) {
     struct connection *conn = &connections[slot];
     switch (conn->phase) {
@@ -620,9 +647,7 @@ static void complete_read(uint32_t slot, const uint8_t *payload) {
         break;
     }
 
-    conn->phase = ABORTED;
-    conn->operation = 0;
-    emit(PLECTO_ABI_ACTION_ABORT_STREAM, slot, 0, 0, 0, 0);
+    abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
 }
 
 static void complete_payload(uint32_t slot, const uint8_t *payload) {
@@ -662,7 +687,7 @@ static void release_delivery(uint32_t slot) {
 static void transport_closed(uint32_t slot, uint32_t reason) {
     struct connection *conn = &connections[slot];
     if (conn->phase == ABORTED) {
-        reason = PLECTO_ABI_CLOSE_PROTOCOL;
+        reason = conn->abort_reason;
     } else if (reason == PLECTO_ABI_CLOSE_EOF && conn->phase != DATA_HEADER && conn->phase != DATA_DELIVERED) {
         reason = PLECTO_ABI_CLOSE_TRUNCATED;
     }
@@ -670,6 +695,7 @@ static void transport_closed(uint32_t slot, uint32_t reason) {
     conn->write_operation = 0;
     conn->payload_operation = 0;
     conn->phase = CLOSED;
+    conn->negotiation_deadline = 0;
 
     uint8_t metadata[PLECTO_ABI_ACTION_PEER_CLOSED_SIZE];
     write_u32(metadata + PLECTO_ABI_ACTION_PEER_CLOSED_REASON, reason);
@@ -692,6 +718,12 @@ static void attach(uint32_t slot, uint32_t generation) {
     write_be32(conn->write_bytes + PLECTO_ABI_WIRE_HEADER_BYTES, 1);
     write_be32(conn->write_bytes + PLECTO_ABI_WIRE_HEADER_BYTES + 4, 0);
     emit_write(slot);
+
+    conn->negotiation_deadline = previous_time + negotiation_timeout;
+    uint8_t metadata[PLECTO_ABI_ACTION_NEGOTIATION_DEADLINE_SIZE];
+    write_u32(metadata + PLECTO_ABI_ACTION_NEGOTIATION_DEADLINE_MICROS_LOW, (uint32_t)conn->negotiation_deadline);
+    write_u32(metadata + PLECTO_ABI_ACTION_NEGOTIATION_DEADLINE_MICROS_HIGH, (uint32_t)(conn->negotiation_deadline >> 32));
+    emit(PLECTO_ABI_ACTION_NEGOTIATION_DEADLINE, slot, 0, 0, metadata, sizeof(metadata));
 }
 
 static void apply(uint32_t index) {
@@ -718,6 +750,12 @@ static void apply(uint32_t index) {
         break;
     case PLECTO_ABI_EVENT_TRANSPORT_CLOSED:
         transport_closed(slot, read_u32(input_bytes(event) + PLECTO_ABI_EVENT_TRANSPORT_CLOSED_REASON));
+        break;
+    case PLECTO_ABI_EVENT_NEGOTIATION_EXPIRED:
+        if (connections[slot].negotiation_deadline != 0 &&
+            record_word(event, PLECTO_ABI_RECORD_GENERATION) == connections[slot].generation) {
+            abort_stream(slot, PLECTO_ABI_CLOSE_TIMEOUT);
+        }
         break;
     }
 }
@@ -754,7 +792,7 @@ int32_t step(uint32_t event_count, uint32_t metadata_bytes, uint32_t now_lo, uin
     uint64_t now = (uint64_t)now_hi << 32 | now_lo;
     if (event_count > PLECTO_ABI_BATCH_SLOTS || metadata_bytes > PLECTO_ABI_CAPACITY_INPUT_METADATA ||
         event_count * PLECTO_ABI_ACTIONS_PER_EVENT > UINT32_MAX - last_operation || now < previous_time ||
-        !valid_events(event_count, metadata_bytes)) {
+        !valid_events(event_count, metadata_bytes, now)) {
         return fail(PLECTO_ABI_ERROR_BATCH);
     }
 

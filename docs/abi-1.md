@@ -59,3 +59,9 @@ protocol failure after an abort, and truncation when EOF interrupts negotiation 
 observes only part of a common header before EOF, it reports truncation explicitly. The connection slot
 can be attached again with a strictly greater generation once closure is confirmed and its delivery is
 released. The core discards I/O completions tagged with a retired generation.
+
+Configuration includes a positive negotiation timeout in microseconds. ATTACH publishes an absolute deadline
+as a low and high word using the time supplied to `step`. The host's timer event names the slot and generation.
+Expiry at or after that deadline requests abort. It keeps the slot occupied until the host confirms closure.
+Readiness, abort and closure retire the timer. Its later callback produces no action. Early expiry on a live
+negotiation is an ABI error.

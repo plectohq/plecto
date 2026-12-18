@@ -53,3 +53,9 @@ operation once, emits the corresponding buffer release and resumes reads on an o
 A transport-closed event confirms that the host has settled its stream operations. The host discards
 buffers for canceled payload reads. A completed delivery remains readable after peer loss and can be
 released by its original operation. Release after closure returns the buffer without scheduling a read.
+
+The host reports a close reason after it settles the generation's stream operations. The core reports
+protocol failure after an abort, and truncation when EOF interrupts negotiation or a payload. If the host
+observes only part of a common header before EOF, it reports truncation explicitly. The connection slot
+can be attached again with a strictly greater generation once closure is confirmed and its delivery is
+released. The core discards I/O completions tagged with a retired generation.

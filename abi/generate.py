@@ -66,8 +66,9 @@ def layout(schema):
             if "max_payload_bytes" in entry:
                 constants[f"{prefix}_max_payload_bytes"] = entry["max_payload_bytes"]
 
-    for error in schema["errors"]:
-        constants[f"error_{error['name']}"] = error["value"]
+    for prefix, key in (("error", "errors"), ("close", "close_reasons")):
+        for entry in schema[key]:
+            constants[f"{prefix}_{entry['name']}"] = entry["value"]
     return constants
 
 

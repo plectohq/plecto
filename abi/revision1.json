@@ -59,7 +59,7 @@
       "id": 1,
       "record_fields": ["kind", "connection_slot", "generation"],
       "payload_fields": [],
-      "legal_state": "Initialized instance and vacant configured connection slot, with positive generation.",
+      "legal_state": "A vacant slot or a settled slot with no held delivery; the new generation is strictly greater.",
       "ownership": "On successful step, the binding owns the stream and the core records its generation.",
       "error": "batch"
     },
@@ -95,9 +95,9 @@
     {
       "name": "transport_closed",
       "id": 5,
-      "record_fields": ["kind", "connection_slot", "generation"],
-      "payload_fields": [],
-      "legal_state": "A live generation has lost its stream and the host has settled its outstanding I/O.",
+      "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["reason"],
+      "legal_state": "The host has settled all outstanding I/O on the named generation and reports a transport reason.",
       "ownership": "Application-held deliveries remain owned by the application. The host disposes of incomplete reads.",
       "error": "batch"
     },
@@ -218,8 +218,8 @@
     {
       "name": "peer_closed",
       "id": 12,
-      "record_fields": ["kind", "connection_slot", "generation"],
-      "payload_fields": [],
+      "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["reason"],
       "legal_state": "The transport has confirmed that operations on the generation are settled.",
       "ownership": "Application-held deliveries remain valid.",
       "error": "No new reads or writes may be issued for the generation."
@@ -227,5 +227,31 @@
   ],
   "actions_per_event": 3,
   "config_declaration_fields": ["channel", "window_bytes", "window_messages", "message_bytes", "name_bytes"],
-  "action_metadata_stride": 272
+  "action_metadata_stride": 272,
+  "close_reasons": [
+    {
+      "name": "eof",
+      "value": 1
+    },
+    {
+      "name": "truncated",
+      "value": 2
+    },
+    {
+      "name": "read_error",
+      "value": 3
+    },
+    {
+      "name": "write_error",
+      "value": 4
+    },
+    {
+      "name": "canceled",
+      "value": 5
+    },
+    {
+      "name": "protocol",
+      "value": 6
+    }
+  ]
 }

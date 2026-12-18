@@ -59,6 +59,7 @@ func main() {
 		{name: "oversized message window", manifest: []wire.Frame{declaration(3, "control", 1024, 4097, 512)}, abortAt: "body"},
 		{name: "message larger than window", manifest: []wire.Frame{declaration(3, "control", 1024, 4, 1025)}, abortAt: "body"},
 		{name: "wrong HELLO length", wireOffset: 11, wireByte: 9},
+		{name: "malformed HELLO with outstanding write and peer reuse", wireOffset: 11, wireByte: 9, reuse: true},
 		{name: "wrong HELLO version", invalidBody: true, wireOffset: 15, wireByte: 2},
 		{name: "nonzero HELLO reserved field", invalidBody: true, wireOffset: 19, wireByte: 1},
 		{name: "wrong operation", abiOffset: abi.RecordOperationID, abiValue: 99},
@@ -87,6 +88,7 @@ type scenario struct {
 	localFirst  bool
 	badWrite    bool
 	badConfig   bool
+	reuse       bool
 	data        *dataScenario
 }
 
@@ -207,7 +209,7 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	if err := expectStatus(output, 1); err != nil {
 		return err
 	}
-	localOp, err := readWrite(output, localDeclaration)
+	localOp, localBytes, err := readWriteFor(output, localDeclaration, slot, generation)
 	if err != nil {
 		return err
 	}
@@ -229,7 +231,10 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return expectStatus(output, abi.ErrorBatch)
 	}
 	if test.wireOffset != 0 && !test.invalidBody {
-		return readSignal(output, abi.ActionAbortStream)
+		if err := readSignal(output, abi.ActionAbortStream); err != nil || !test.reuse {
+			return err
+		}
+		return exerciseReuse(input, output, outboundHello, localBytes, header, localOp)
 	}
 	body, err := readRequest(output, abi.ActionReadHello, 8)
 	if err != nil {
@@ -273,6 +278,101 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return err
 	}
 	return expectStatus(output, 0)
+}
+
+func exerciseReuse(input io.Writer, output io.Reader, hello, oldWrite []byte, readOp, writeOp uint32) error {
+	var ledger buffer.Ledger
+	writeBuffer, ok := ledger.Adopt(oldWrite)
+	if !ok {
+		return fmt.Errorf("host ledger refused the outstanding write")
+	}
+	const otherSlot, otherGeneration = 0, 24
+	if err := writeEventFor(input, abi.EventAttach, 0, otherSlot, otherGeneration, nil, scenario{}); err != nil {
+		return err
+	}
+	_, otherWrite, err := readAttach(output, hello, otherSlot, otherGeneration)
+	if err != nil {
+		return err
+	}
+	if err := closePeerFor(input, output, slot, generation, abi.CloseCanceled, abi.CloseProtocol); err != nil {
+		return err
+	}
+	if !ledger.Release(writeBuffer) {
+		return fmt.Errorf("host did not own the canceled write buffer")
+	}
+	const replacementGeneration = generation + 1
+	if err := writeEventFor(input, abi.EventAttach, 0, slot, replacementGeneration, nil, scenario{}); err != nil {
+		return err
+	}
+	replacementRead, replacementWrite, err := readAttach(output, hello, slot, replacementGeneration)
+	if err != nil {
+		return err
+	}
+	if replacementRead == readOp || replacementWrite == writeOp || replacementWrite == otherWrite {
+		return fmt.Errorf("connection reuse duplicated a read or write operation")
+	}
+	newBuffer, ok := ledger.Adopt(hello)
+	if !ok || newBuffer.Slot != writeBuffer.Slot || newBuffer.Generation == writeBuffer.Generation ||
+		ledger.Release(writeBuffer) {
+		return fmt.Errorf("a stale write handle reached its replacement buffer")
+	}
+
+	written := binary.LittleEndian.AppendUint32(nil, uint32(len(oldWrite)))
+	if err := writeEvent(input, abi.EventWriteComplete, writeOp, written, scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, readOp, hello[:12], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return err
+	}
+	if err := writeEventFor(input, abi.EventMetadataRead, replacementRead, slot, replacementGeneration, hello[:12], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	if _, err := requestFor(output, abi.ActionReadHello, 8, slot, replacementGeneration); err != nil {
+		return err
+	}
+
+	written = binary.LittleEndian.AppendUint32(nil, uint32(len(hello)))
+	if err := writeEventFor(input, abi.EventWriteComplete, otherWrite, otherSlot, otherGeneration, written, scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	declaration, err := declaration(7, "control", 1024, 4, 512).AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	if _, _, err := readWriteFor(output, declaration, otherSlot, otherGeneration); err != nil {
+		return err
+	}
+	if err := closePeerFor(input, output, slot, replacementGeneration, abi.CloseEof, abi.CloseTruncated); err != nil {
+		return err
+	}
+	if !ledger.Release(newBuffer) {
+		return fmt.Errorf("replacement buffer was already released")
+	}
+	return closePeerFor(input, output, otherSlot, otherGeneration, abi.CloseWriteError, abi.CloseWriteError)
+}
+
+func readAttach(output io.Reader, hello []byte, peerSlot, peerGeneration uint32) (uint32, uint32, error) {
+	if err := expectStatus(output, 2); err != nil {
+		return 0, 0, err
+	}
+	read, err := requestFor(output, abi.ActionReadHeader, 12, peerSlot, peerGeneration)
+	if err != nil {
+		return 0, 0, err
+	}
+	write, _, err := readWriteFor(output, hello, peerSlot, peerGeneration)
+	return read, write, err
 }
 
 func issueReady(input io.Writer, output io.Reader, operation, size uint32, ready []byte, remoteReady bool) (uint32, uint32, error) {
@@ -387,8 +487,11 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	if err := writeEvent(input, abi.EventPayloadComplete, operation, completion[:], scenario{}); err != nil {
 		return err
 	}
-	if test.lossBefore || test.stale {
-		if test.stale && !ledger.Release(handle) {
+	if test.lossBefore {
+		return expectStatus(output, 0)
+	}
+	if test.stale {
+		if !ledger.Release(handle) {
 			return fmt.Errorf("host could not retire the rejected buffer")
 		}
 		return expectStatus(output, abi.ErrorBatch)
@@ -430,10 +533,35 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 }
 
 func closePeer(input io.Writer, output io.Reader) error {
-	if err := writeEvent(input, abi.EventTransportClosed, 0, nil, scenario{}); err != nil {
+	return closePeerFor(input, output, slot, generation, abi.CloseCanceled, abi.CloseCanceled)
+}
+
+func closePeerFor(input io.Writer, output io.Reader, peerSlot, peerGeneration, reason, expected uint32) error {
+	payload := binary.LittleEndian.AppendUint32(nil, reason)
+	if err := writeEventFor(input, abi.EventTransportClosed, 0, peerSlot, peerGeneration, payload, scenario{}); err != nil {
 		return err
 	}
-	return readSignal(output, abi.ActionPeerClosed)
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	var record [abi.RecordSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return err
+	}
+	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != abi.ActionPeerClosed ||
+		binary.LittleEndian.Uint32(record[abi.RecordConnectionSlot:]) != peerSlot ||
+		binary.LittleEndian.Uint32(record[abi.RecordGeneration:]) != peerGeneration ||
+		binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:]) != abi.ActionPeerClosedSize {
+		return fmt.Errorf("unexpected peer closure record: %x", record)
+	}
+	var metadata [abi.ActionPeerClosedSize]byte
+	if _, err := io.ReadFull(output, metadata[:]); err != nil {
+		return err
+	}
+	if got := binary.LittleEndian.Uint32(metadata[abi.ActionPeerClosedReason:]); got != expected {
+		return fmt.Errorf("peer close reason %d, want %d", got, expected)
+	}
+	return nil
 }
 
 func readDelivery(output io.Reader, handle buffer.Handle, wanted, channel uint32, lengths []uint32) (uint32, error) {
@@ -509,24 +637,31 @@ func completeWrite(input io.Writer, operation, written uint32) error {
 }
 
 func readWrite(output io.Reader, expected []byte) (uint32, error) {
+	operation, _, err := readWriteFor(output, expected, slot, generation)
+	return operation, err
+}
+
+func readWriteFor(output io.Reader, expected []byte, peerSlot, peerGeneration uint32) (uint32, []byte, error) {
 	var record [abi.RecordSize]byte
 	if _, err := io.ReadFull(output, record[:]); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	kind := binary.LittleEndian.Uint32(record[abi.RecordKind:])
 	operation := binary.LittleEndian.Uint32(record[abi.RecordOperationID:])
 	size := binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:])
-	if kind != abi.ActionWriteFrame || operation == 0 || size != uint32(len(expected)) {
-		return 0, fmt.Errorf("unexpected frame write kind %d, operation %d, size %d", kind, operation, size)
+	if kind != abi.ActionWriteFrame || operation == 0 || size != uint32(len(expected)) ||
+		binary.LittleEndian.Uint32(record[abi.RecordConnectionSlot:]) != peerSlot ||
+		binary.LittleEndian.Uint32(record[abi.RecordGeneration:]) != peerGeneration {
+		return 0, nil, fmt.Errorf("unexpected frame write kind %d, operation %d, size %d", kind, operation, size)
 	}
 	var payload [abi.ActionWriteFrameMaxPayloadBytes]byte
 	if _, err := io.ReadFull(output, payload[:size]); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if !bytes.Equal(payload[:size], expected) {
-		return 0, fmt.Errorf("local wire bytes %x, want %x", payload[:size], expected)
+		return 0, nil, fmt.Errorf("local wire bytes %x, want %x", payload[:size], expected)
 	}
-	return operation, nil
+	return operation, payload[:size], nil
 }
 
 func declaration(channel uint32, name string, windowBytes, slots, messageBytes uint32) wire.Frame {
@@ -584,11 +719,15 @@ func exchangeManifest(input io.Writer, output io.Reader, header uint32, test sce
 }
 
 func writeEvent(input io.Writer, kind, operation uint32, data []byte, test scenario) error {
+	return writeEventFor(input, kind, operation, slot, generation, data, test)
+}
+
+func writeEventFor(input io.Writer, kind, operation, peerSlot, peerGeneration uint32, data []byte, test scenario) error {
 	var record [abi.RecordSize]byte
 	binary.LittleEndian.PutUint32(record[abi.RecordKind:], kind)
 	binary.LittleEndian.PutUint32(record[abi.RecordOperationID:], operation)
-	binary.LittleEndian.PutUint32(record[abi.RecordConnectionSlot:], slot)
-	binary.LittleEndian.PutUint32(record[abi.RecordGeneration:], generation)
+	binary.LittleEndian.PutUint32(record[abi.RecordConnectionSlot:], peerSlot)
+	binary.LittleEndian.PutUint32(record[abi.RecordGeneration:], peerGeneration)
 	binary.LittleEndian.PutUint32(record[abi.RecordMetadataBytes:], uint32(len(data)))
 	if test.abiOffset != 0 {
 		binary.LittleEndian.PutUint32(record[test.abiOffset:], test.abiValue)
@@ -638,6 +777,10 @@ func readRequest(output io.Reader, kind, wanted uint32) (uint32, error) {
 }
 
 func request(output io.Reader, kind, wanted uint32) (uint32, error) {
+	return requestFor(output, kind, wanted, slot, generation)
+}
+
+func requestFor(output io.Reader, kind, wanted, peerSlot, peerGeneration uint32) (uint32, error) {
 	var record [abi.RecordSize]byte
 	if _, err := io.ReadFull(output, record[:]); err != nil {
 		return 0, err
@@ -657,8 +800,8 @@ func request(output io.Reader, kind, wanted uint32) (uint32, error) {
 	}{
 		{"kind", record[abi.RecordKind:], kind},
 		{"flags", record[abi.RecordFlags:], 0},
-		{"connection slot", record[abi.RecordConnectionSlot:], slot},
-		{"generation", record[abi.RecordGeneration:], generation},
+		{"connection slot", record[abi.RecordConnectionSlot:], peerSlot},
+		{"generation", record[abi.RecordGeneration:], peerGeneration},
 		{"local channel", record[abi.RecordLocalChannelID:], 0},
 		{"wanted bytes", metadata[abi.ActionReadHeaderWantedBytes:], wanted},
 	}

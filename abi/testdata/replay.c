@@ -11,29 +11,67 @@ int32_t init(uint32_t config_bytes);
 int32_t step(uint32_t event_count, uint32_t metadata_bytes, uint32_t now_lo, uint32_t now_hi);
 uint32_t pending(void);
 
+static uint32_t read_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static int write_status(int32_t result) {
+    uint32_t value = (uint32_t)result;
+    uint8_t raw[] = {(uint8_t)value, (uint8_t)(value >> 8), (uint8_t)(value >> 16), (uint8_t)(value >> 24)};
+    return fwrite(raw, 1, sizeof(raw), stdout) == sizeof(raw);
+}
+
 int main(void) {
     uint8_t *memory = abi_native_memory();
     uint8_t *config = memory + region(PLECTO_ABI_REGION_CONFIG);
-    uint8_t *events = memory + region(PLECTO_ABI_REGION_EVENTS);
-    const uint8_t *actions = memory + region(PLECTO_ABI_REGION_ACTIONS);
+    uint8_t *event = memory + region(PLECTO_ABI_REGION_EVENTS);
+    uint8_t *input = memory + region(PLECTO_ABI_REGION_INPUT_METADATA);
+    const uint8_t *action = memory + region(PLECTO_ABI_REGION_ACTIONS);
     const uint8_t *output = memory + region(PLECTO_ABI_REGION_OUTPUT_METADATA);
 
     if (abi_version() != PLECTO_ABI_REVISION ||
         capacity(PLECTO_ABI_REGION_EVENTS) < PLECTO_ABI_RECORD_SIZE ||
-        capacity(PLECTO_ABI_REGION_OUTPUT_METADATA) < PLECTO_ABI_ACTION_READ_HEADER_SIZE ||
         fread(config, 1, PLECTO_ABI_CONFIG_SIZE, stdin) != PLECTO_ABI_CONFIG_SIZE ||
-        init(PLECTO_ABI_CONFIG_SIZE) != 0 ||
-        fread(events, 1, PLECTO_ABI_RECORD_SIZE, stdin) != PLECTO_ABI_RECORD_SIZE ||
-        step(1, 0, 1, 0) != 1 ||
-        pending() != 0) {
-        fputs("native runner could not complete the ATTACH step\n", stderr);
+        init(PLECTO_ABI_CONFIG_SIZE) != 0) {
+        fputs("native runner could not initialize\n", stderr);
         return 1;
     }
 
-    if (fwrite(actions, 1, PLECTO_ABI_RECORD_SIZE, stdout) != PLECTO_ABI_RECORD_SIZE ||
-        fwrite(output, 1, PLECTO_ABI_ACTION_READ_HEADER_SIZE, stdout) != PLECTO_ABI_ACTION_READ_HEADER_SIZE) {
-        fputs("native runner could not write the read action\n", stderr);
-        return 1;
+    uint32_t now = 0;
+    for (;;) {
+        size_t count = fread(event, 1, PLECTO_ABI_RECORD_SIZE, stdin);
+        if (count == 0 && feof(stdin)) {
+            return 0;
+        }
+        uint32_t size = read_u32(event + PLECTO_ABI_RECORD_METADATA_BYTES);
+        if (count != PLECTO_ABI_RECORD_SIZE ||
+            size > capacity(PLECTO_ABI_REGION_INPUT_METADATA) ||
+            fread(input, 1, size, stdin) != size) {
+            fputs("native runner rejected an event\n", stderr);
+            return 1;
+        }
+
+        int32_t result = step(1, size, ++now, 0);
+        if (!write_status(result)) {
+            return 1;
+        }
+        if (result < 0) {
+            return fflush(stdout) != 0;
+        }
+        if (result != 1 || pending() != 0) {
+            fputs("expected one native action and no pending work\n", stderr);
+            return 1;
+        }
+
+        uint32_t offset = read_u32(action + PLECTO_ABI_RECORD_METADATA_OFFSET);
+        size = read_u32(action + PLECTO_ABI_RECORD_METADATA_BYTES);
+        uint32_t output_capacity = capacity(PLECTO_ABI_REGION_OUTPUT_METADATA);
+        if (offset > output_capacity || size > output_capacity - offset ||
+            fwrite(action, 1, PLECTO_ABI_RECORD_SIZE, stdout) != PLECTO_ABI_RECORD_SIZE ||
+            fwrite(output + offset, 1, size, stdout) != size ||
+            fflush(stdout) != 0) {
+            fputs("native runner could not write an action\n", stderr);
+            return 1;
+        }
     }
-    return 0;
 }

@@ -18,3 +18,9 @@ so it consumes the whole batch in one call.
 The native replay uses generated Go constants to write configuration and an ATTACH record. The C runner reads
 them using the generated C constants and returns a header request. The Go replay checks all action fields and
 the requested byte count.
+
+The HELLO replay submits metadata-read completions for the outstanding connection slot, generation and operation.
+The core accepts the exact requested length and rejects overlapping metadata ranges. Its first read is the 12-byte
+wire header. A valid HELLO header requests the 8-byte body. A valid version 0.1 body requests the next wire header.
+A malformed HELLO yields an abort action for that connection. An invalid ABI completion ends the instance with a
+batch error. Handling the frame after HELLO is deferred to the negotiation slice.

@@ -58,6 +58,8 @@ def layout(schema):
             prefix = f"{namespace}_{name}"
             constants[prefix] = entry_id
             add_layout(constants, prefix, entry["payload_fields"], scalar_bytes)
+            if "max_payload_bytes" in entry:
+                constants[f"{prefix}_max_payload_bytes"] = entry["max_payload_bytes"]
 
     for error in schema["errors"]:
         constants[f"error_{error['name']}"] = error["value"]

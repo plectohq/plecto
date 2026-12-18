@@ -31,6 +31,17 @@
       "legal_state": "Initialized instance and vacant configured connection slot, with positive generation.",
       "ownership": "On successful step, the binding owns the stream and the core records its generation.",
       "error": "batch"
+    },
+    {
+      "name": "metadata_read",
+      "id": 2,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_encoding": "Exactly the bytes requested by the outstanding metadata read.",
+      "payload_fields": [],
+      "max_payload_bytes": 12,
+      "legal_state": "An outstanding HELLO header or body read matches the slot, generation, operation and size.",
+      "ownership": "The host lends the input bytes for this step. Completion retires the read operation.",
+      "error": "batch for malformed ABI records; abort_stream for a malformed wire HELLO."
     }
   ],
   "actions": [
@@ -42,6 +53,24 @@
       "legal_state": "After accepting ATTACH, with one header read outstanding on the connection.",
       "ownership": "The binding owns stream I/O. The action and its metadata are borrowed until the next step.",
       "error": "A later transport event reports I/O failure."
+    },
+    {
+      "name": "read_hello",
+      "id": 2,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["wanted_bytes"],
+      "legal_state": "After validating a HELLO common header, with one HELLO body read outstanding.",
+      "ownership": "The host borrows the action and metadata until the next step and owns stream I/O.",
+      "error": "A later transport event reports I/O failure."
+    },
+    {
+      "name": "abort_stream",
+      "id": 3,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "A HELLO header or body failed validation and the outstanding read was retired.",
+      "ownership": "The host aborts the stream. It owns the stream until transport teardown.",
+      "error": "Transport teardown does not revive the failed generation."
     }
   ]
 }

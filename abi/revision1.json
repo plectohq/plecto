@@ -1,0 +1,47 @@
+{
+  "revision": 1,
+  "byte_order": "little",
+  "scalar_bytes": 4,
+  "wire_header_bytes": 12,
+  "max_connections": 64,
+  "batch_slots": 16,
+  "regions": [
+    {"name": "config", "id": 1, "offset": 16, "capacity": 4},
+    {"name": "events", "id": 2, "offset": 32, "capacity": 512},
+    {"name": "input_metadata", "id": 3, "offset": 544, "capacity": 256},
+    {"name": "actions", "id": 4, "offset": 800, "capacity": 512},
+    {"name": "output_metadata", "id": 5, "offset": 1312, "capacity": 256}
+  ],
+  "config_fields": ["connection_slots"],
+  "record_fields": [
+    "kind", "flags", "operation_id", "connection_slot", "generation", "local_channel_id",
+    "metadata_offset", "metadata_bytes"
+  ],
+  "errors": [
+    {"name": "state", "value": -1},
+    {"name": "config", "value": -2},
+    {"name": "batch", "value": -3}
+  ],
+  "events": [
+    {
+      "name": "attach",
+      "id": 1,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "Initialized instance and vacant configured connection slot, with positive generation.",
+      "ownership": "On successful step, the binding owns the stream and the core records its generation.",
+      "error": "batch"
+    }
+  ],
+  "actions": [
+    {
+      "name": "read_header",
+      "id": 1,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["wanted_bytes"],
+      "legal_state": "After accepting ATTACH, with one header read outstanding on the connection.",
+      "ownership": "The binding owns stream I/O. The action and its metadata are borrowed until the next step.",
+      "error": "A later transport event reports I/O failure."
+    }
+  ]
+}

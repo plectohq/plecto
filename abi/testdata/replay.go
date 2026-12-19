@@ -29,6 +29,8 @@ func main() {
 	control := declaration(3, "control", 1024, 4, 512)
 	ready := wire.Frame{Type: wire.Ready}
 	scenarios := []scenario{
+		{name: "partial READY write resumes with the remaining suffix",
+			manifest: []wire.Frame{control, ready}, shortReady: true},
 		{name: "crossed channel IDs match by name and unmatched receive channel is inactive",
 			manifest: []wire.Frame{
 				declaration(3, "preview", 1024, 4, 512),
@@ -112,6 +114,7 @@ type scenario struct {
 	localManifest []wire.Frame
 	abortAt       string
 	localFirst    bool
+	shortReady    bool
 	badWrite      bool
 	badConfig     bool
 	reuse         bool
@@ -328,7 +331,7 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	}
 	var readyOp uint32
 	if test.localFirst {
-		readyOp, _, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, false)
+		readyOp, _, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, false, false)
 		if err != nil {
 			return err
 		}
@@ -370,10 +373,13 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return nil
 	}
 	if !test.localFirst {
-		readyOp, dataOp, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, true)
+		readyOp, dataOp, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, true, test.shortReady)
 		if err != nil {
 			return err
 		}
+	}
+	if test.shortReady {
+		return nil
 	}
 	if test.data != nil {
 		dataChannel := test.data.channel
@@ -569,7 +575,7 @@ func attachedActions(output io.Reader, hello []byte, peerSlot, peerGeneration ui
 	return read, write, err
 }
 
-func issueReady(input io.Writer, output io.Reader, operation, size uint32, ready []byte, remoteReady bool) (uint32, uint32, error) {
+func issueReady(input io.Writer, output io.Reader, operation, size uint32, ready []byte, remoteReady, shortReady bool) (uint32, uint32, error) {
 	if err := completeWrite(input, operation, size); err != nil {
 		return 0, 0, err
 	}
@@ -588,7 +594,30 @@ func issueReady(input io.Writer, output io.Reader, operation, size uint32, ready
 		return 0, 0, err
 	}
 	dataOp, err := request(output, abi.ActionReadHeader, 12)
-	return readyOp, dataOp, err
+	if err != nil || !shortReady {
+		return readyOp, dataOp, err
+	}
+	const partial = 2
+	if err := completeWrite(input, readyOp, partial); err != nil {
+		return 0, 0, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, 0, err
+	}
+	resumed, err := readWrite(output, ready[partial:])
+	if err != nil {
+		return 0, 0, err
+	}
+	if resumed == readyOp {
+		return 0, 0, fmt.Errorf("partial READY write reused operation %d", resumed)
+	}
+	if err := completeWrite(input, resumed, uint32(len(ready)-partial)); err != nil {
+		return 0, 0, err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return 0, 0, err
+	}
+	return readyOp, dataOp, nil
 }
 
 func exchangeData(input io.Writer, output io.Reader, header, channel uint32, test dataScenario) error {

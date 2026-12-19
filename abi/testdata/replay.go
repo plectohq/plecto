@@ -29,6 +29,7 @@ func main() {
 	control := declaration(3, "control", 1024, 4, 512)
 	ready := wire.Frame{Type: wire.Ready}
 	scenarios := []scenario{
+		{name: "batched peers keep channel matching independent", batchedChannels: true},
 		{name: "partial READY write resumes with the remaining suffix",
 			manifest: []wire.Frame{control, ready}, shortReady: true},
 		{name: "crossed channel IDs match by name and unmatched receive channel is inactive",
@@ -104,22 +105,23 @@ func main() {
 }
 
 type scenario struct {
-	name          string
-	wireOffset    int
-	wireByte      byte
-	invalidBody   bool
-	abiOffset     int
-	abiValue      uint32
-	manifest      []wire.Frame
-	localManifest []wire.Frame
-	abortAt       string
-	localFirst    bool
-	shortReady    bool
-	badWrite      bool
-	badConfig     bool
-	reuse         bool
-	timer         string
-	data          *dataScenario
+	name            string
+	wireOffset      int
+	wireByte        byte
+	invalidBody     bool
+	abiOffset       int
+	abiValue        uint32
+	manifest        []wire.Frame
+	localManifest   []wire.Frame
+	abortAt         string
+	localFirst      bool
+	shortReady      bool
+	batchedChannels bool
+	badWrite        bool
+	badConfig       bool
+	reuse           bool
+	timer           string
+	data            *dataScenario
 }
 
 type dataScenario struct {
@@ -164,6 +166,9 @@ func replay(nativeRunner string, test scenario) error {
 }
 
 func exchange(input io.Writer, output io.Reader, test scenario) error {
+	if test.batchedChannels {
+		return exchangeBatchedChannels(input, output)
+	}
 	raw, err := wire.HelloFrame().AppendTo(nil)
 	if err != nil {
 		return err
@@ -408,6 +413,217 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return err
 	}
 	return expectStatus(output, 0)
+}
+
+func exchangeBatchedChannels(input io.Writer, output io.Reader) error {
+	const localChannel = 7
+	const peerA, generationA = 0, 31
+	const peerB, generationB = 1, 32
+	local := declaration(localChannel, "control", 1024, 4, 512)
+	config := make([]byte, abi.ConfigSize)
+	binary.LittleEndian.PutUint32(config[abi.ConfigConnectionSlots:], 2)
+	binary.LittleEndian.PutUint32(config[abi.ConfigDeclarationCount:], 1)
+	binary.LittleEndian.PutUint32(config[abi.ConfigNegotiationTimeoutMicros:], timeoutMicros)
+	binary.LittleEndian.PutUint32(config[abi.ConfigReceivePayloadLow:], 1<<20)
+	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveSlotsLow:], 64)
+	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveMetadataLow:], 1<<16)
+	entry := make([]byte, abi.ConfigDeclarationSize)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationChannel:], local.Channel)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowBytes:], 1024)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowMessages:], 4)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationMessageBytes:], 512)
+	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationNameBytes:], uint32(len("control")))
+	config = append(config, entry...)
+	config = append(config, "control"...)
+	prefix := binary.LittleEndian.AppendUint32(nil, uint32(len(config)))
+	if _, err := input.Write(append(prefix, config...)); err != nil {
+		return err
+	}
+
+	attachA := eventRecord(abi.EventAttach, 0, peerA, generationA, 0, scenario{})
+	attachB := eventRecord(abi.EventAttach, 0, peerB, generationB, 0, scenario{})
+	if err := writeBatch(input, 0, append(attachA[:], attachB[:]...), nil); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 6); err != nil {
+		return err
+	}
+	hello, err := wire.HelloFrame().AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	peers := []struct {
+		slot       uint32
+		generation uint32
+		headerOp   uint32
+		writeOp    uint32
+	}{
+		{slot: peerA, generation: generationA},
+		{slot: peerB, generation: generationB},
+	}
+	for i := range peers {
+		peer := &peers[i]
+		peer.headerOp, err = requestFor(output, abi.ActionReadHeader, 12, peer.slot, peer.generation)
+		if err != nil {
+			return err
+		}
+		peer.writeOp, _, err = readWriteFor(output, hello, peer.slot, peer.generation)
+		if err != nil {
+			return err
+		}
+		if _, err := readDeadline(output, peer.slot, peer.generation); err != nil {
+			return err
+		}
+	}
+
+	dataHeaders := make([]uint32, len(peers))
+	for i, peer := range peers {
+		remote := declaration(3, "control", 1024, 4, 512)
+		if i == 1 {
+			remote = declaration(3, "preview", 1024, 4, 512)
+		}
+		dataHeaders[i], err = negotiateBatchedPeer(input, output, peer.slot, peer.generation,
+			peer.headerOp, peer.writeOp, local, remote)
+		if err != nil {
+			return fmt.Errorf("peer slot %d: %w", peer.slot, err)
+		}
+	}
+	valid, err := (wire.Frame{
+		Type: wire.Data, Flags: wire.First | wire.Last, Channel: localChannel,
+		Body: []byte{0, 1, 0, 0, 0, 0, 0, 2, 'h', 'i'},
+	}).AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	unmatched, err := (wire.Frame{
+		Type: wire.Data, Flags: wire.First | wire.Last, Channel: localChannel,
+		Body: []byte{0, 1, 0, 0, 0, 0, 0, 2, 'n', 'o'},
+	}).AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	first := eventRecord(abi.EventMetadataRead, dataHeaders[0], peerA, generationA, 12, scenario{})
+	second := eventRecord(abi.EventMetadataRead, dataHeaders[1], peerB, generationB, 12, scenario{})
+	binary.LittleEndian.PutUint32(second[abi.RecordMetadataOffset:], 12)
+	metadata := append(append([]byte(nil), valid[:12]...), unmatched[:12]...)
+	if err := writeBatch(input, 0, append(first[:], second[:]...), metadata); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	if _, err := requestFor(output, abi.ActionReadDataMetadata, 4, peerA, generationA); err != nil {
+		return err
+	}
+	return signalFor(output, abi.ActionAbortStream, peerB, generationB)
+}
+
+func negotiateBatchedPeer(input io.Writer, output io.Reader, peerSlot, peerGeneration, helloRead, helloWrite uint32,
+	local, remote wire.Frame) (uint32, error) {
+	remoteHello, err := wire.HelloFrame().AppendTo(nil)
+	if err != nil {
+		return 0, err
+	}
+	if err := completeWriteFor(input, helloWrite, uint32(len(remoteHello)), peerSlot, peerGeneration); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	localDeclaration, err := local.AppendTo(nil)
+	if err != nil {
+		return 0, err
+	}
+	localWrite, _, err := readWriteFor(output, localDeclaration, peerSlot, peerGeneration)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEventFor(input, abi.EventMetadataRead, helloRead, peerSlot, peerGeneration,
+		remoteHello[:12], scenario{}); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	helloBody, err := requestFor(output, abi.ActionReadHello, 8, peerSlot, peerGeneration)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEventFor(input, abi.EventMetadataRead, helloBody, peerSlot, peerGeneration,
+		remoteHello[12:], scenario{}); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	manifestHeader, err := requestFor(output, abi.ActionReadHeader, 12, peerSlot, peerGeneration)
+	if err != nil {
+		return 0, err
+	}
+	if err := completeWriteFor(input, localWrite, uint32(len(localDeclaration)), peerSlot, peerGeneration); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	ready, err := (wire.Frame{Type: wire.Ready}).AppendTo(nil)
+	if err != nil {
+		return 0, err
+	}
+	localReady, _, err := readWriteFor(output, ready, peerSlot, peerGeneration)
+	if err != nil {
+		return 0, err
+	}
+	remoteDeclaration, err := remote.AppendTo(nil)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEventFor(input, abi.EventMetadataRead, manifestHeader, peerSlot, peerGeneration,
+		remoteDeclaration[:12], scenario{}); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	declarationBody, err := requestFor(output, abi.ActionReadDeclaration, uint32(len(remote.Body)), peerSlot, peerGeneration)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEventFor(input, abi.EventMetadataRead, declarationBody, peerSlot, peerGeneration,
+		remoteDeclaration[12:], scenario{}); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	manifestHeader, err = requestFor(output, abi.ActionReadHeader, 12, peerSlot, peerGeneration)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEventFor(input, abi.EventMetadataRead, manifestHeader, peerSlot, peerGeneration,
+		ready[:12], scenario{}); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 3); err != nil {
+		return 0, err
+	}
+	if err := signalFor(output, abi.ActionRemoteReady, peerSlot, peerGeneration); err != nil {
+		return 0, err
+	}
+	if err := signalFor(output, abi.ActionPeerReady, peerSlot, peerGeneration); err != nil {
+		return 0, err
+	}
+	dataHeader, err := requestFor(output, abi.ActionReadHeader, 12, peerSlot, peerGeneration)
+	if err != nil {
+		return 0, err
+	}
+	if err := completeWriteFor(input, localReady, uint32(len(ready)), peerSlot, peerGeneration); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return 0, err
+	}
+	return dataHeader, nil
 }
 
 func timerEvent(input io.Writer, peerGeneration uint32, now uint64) error {
@@ -908,8 +1124,12 @@ func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Hand
 }
 
 func completeWrite(input io.Writer, operation, written uint32) error {
+	return completeWriteFor(input, operation, written, slot, generation)
+}
+
+func completeWriteFor(input io.Writer, operation, written, peerSlot, peerGeneration uint32) error {
 	payload := binary.LittleEndian.AppendUint32(nil, written)
-	return writeEvent(input, abi.EventWriteComplete, operation, payload, scenario{})
+	return writeEventFor(input, abi.EventWriteComplete, operation, peerSlot, peerGeneration, payload, scenario{})
 }
 
 func readWrite(output io.Reader, expected []byte) (uint32, error) {

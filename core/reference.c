@@ -44,12 +44,22 @@ struct connection {
     uint32_t buffer_slot;
     uint32_t buffer_generation;
     uint32_t delivery_operation;
+    uint8_t receive_reserved;
     uint64_t negotiation_deadline;
     uint32_t abort_reason;
 };
 
 static struct connection connections[PLECTO_ABI_MAX_CONNECTIONS];
+struct receive_budget {
+    uint64_t payload;
+    uint64_t slots;
+    uint64_t metadata;
+};
+
 static struct declaration local_manifest[MAX_CHANNELS];
+static struct receive_budget receive_limit;
+static struct receive_budget receive_used;
+static struct receive_budget peer_receive;
 static uint32_t action_count;
 static uint32_t last_operation;
 static uint32_t connection_slots;
@@ -406,6 +416,32 @@ static int save_declaration(struct declaration *manifest, uint32_t channel, cons
     return 1;
 }
 
+static uint64_t config_wide(const uint8_t *config, uint32_t lo, uint32_t hi) {
+    return (uint64_t)read_u32(config + hi) << 32 | read_u32(config + lo);
+}
+
+static int reserve_receive(struct connection *conn) {
+    if (peer_receive.payload > receive_limit.payload - receive_used.payload ||
+        peer_receive.slots > receive_limit.slots - receive_used.slots ||
+        peer_receive.metadata > receive_limit.metadata - receive_used.metadata) {
+        return 0;
+    }
+    receive_used.payload += peer_receive.payload;
+    receive_used.slots += peer_receive.slots;
+    receive_used.metadata += peer_receive.metadata;
+    conn->receive_reserved = 1;
+    return 1;
+}
+
+static void release_receive(struct connection *conn) {
+    if (conn->receive_reserved && conn->phase == CLOSED && conn->delivery_operation == 0) {
+        receive_used.payload -= peer_receive.payload;
+        receive_used.slots -= peer_receive.slots;
+        receive_used.metadata -= peer_receive.metadata;
+        conn->receive_reserved = 0;
+    }
+}
+
 int32_t init(uint32_t config_bytes) {
     if (state != NEW) {
         return fail(PLECTO_ABI_ERROR_STATE);
@@ -440,6 +476,16 @@ int32_t init(uint32_t config_bytes) {
     if (cursor != config_bytes) {
         return fail(PLECTO_ABI_ERROR_CONFIG);
     }
+    for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
+        peer_receive.payload += local_manifest[i].window_bytes;
+        peer_receive.slots += local_manifest[i].window_messages;
+    }
+    peer_receive.metadata = peer_receive.slots * PLECTO_ABI_ACTION_DELIVER_MAX_PAYLOAD_BYTES;
+    receive_limit.payload = config_wide(config, PLECTO_ABI_CONFIG_RECEIVE_PAYLOAD_LOW,
+                                       PLECTO_ABI_CONFIG_RECEIVE_PAYLOAD_HIGH);
+    receive_limit.slots = config_wide(config, PLECTO_ABI_CONFIG_RECEIVE_SLOTS_LOW, PLECTO_ABI_CONFIG_RECEIVE_SLOTS_HIGH);
+    receive_limit.metadata = config_wide(config, PLECTO_ABI_CONFIG_RECEIVE_METADATA_LOW,
+                                        PLECTO_ABI_CONFIG_RECEIVE_METADATA_HIGH);
     connection_slots = slots;
     negotiation_timeout = timeout;
     state = ACTIVE;
@@ -677,6 +723,7 @@ static void release_delivery(uint32_t slot) {
     write_u32(metadata + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_GENERATION, conn->buffer_generation);
     conn->delivery_operation = 0;
     conn->buffer_generation = 0;
+    release_receive(conn);
     emit(PLECTO_ABI_ACTION_RELEASE_BUFFER, slot, 0, 0, metadata, sizeof(metadata));
     if (conn->phase != CLOSED) {
         conn->phase = DATA_HEADER;
@@ -696,6 +743,7 @@ static void transport_closed(uint32_t slot, uint32_t reason) {
     conn->payload_operation = 0;
     conn->phase = CLOSED;
     conn->negotiation_deadline = 0;
+    release_receive(conn);
 
     uint8_t metadata[PLECTO_ABI_ACTION_PEER_CLOSED_SIZE];
     write_u32(metadata + PLECTO_ABI_ACTION_PEER_CLOSED_REASON, reason);
@@ -705,6 +753,11 @@ static void transport_closed(uint32_t slot, uint32_t reason) {
 static void attach(uint32_t slot, uint32_t generation) {
     struct connection *conn = &connections[slot];
     conn->generation = generation;
+    if (!reserve_receive(conn)) {
+        conn->phase = CLOSED;
+        emit(PLECTO_ABI_ACTION_ATTACH_REFUSED, slot, 0, 0, 0, 0);
+        return;
+    }
     conn->phase = HELLO_HEADER;
     conn->write_phase = WRITE_HELLO;
     conn->write_channel = 0;

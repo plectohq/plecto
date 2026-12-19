@@ -10,34 +10,34 @@
       "name": "config",
       "id": 1,
       "offset": 16,
-      "capacity": 9484
+      "capacity": 9508
     },
     {
       "name": "events",
       "id": 2,
-      "offset": 9504,
+      "offset": 9528,
       "capacity": 512
     },
     {
       "name": "input_metadata",
       "id": 3,
-      "offset": 10016,
+      "offset": 10040,
       "capacity": 256
     },
     {
       "name": "actions",
       "id": 4,
-      "offset": 10272,
+      "offset": 10296,
       "capacity": 1536
     },
     {
       "name": "output_metadata",
       "id": 5,
-      "offset": 11808,
+      "offset": 11832,
       "capacity": 13056
     }
   ],
-  "config_fields": ["connection_slots", "declaration_count", "negotiation_timeout_micros"],
+  "config_fields": ["connection_slots", "declaration_count", "negotiation_timeout_micros", "receive_payload_low", "receive_payload_high", "receive_slots_low", "receive_slots_high", "receive_metadata_low", "receive_metadata_high"],
   "record_fields": ["kind", "flags", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
   "errors": [
     {
@@ -241,6 +241,15 @@
       "legal_state": "An attached connection is negotiating. Ready, abort and closed retire this timer.",
       "ownership": "The host schedules a callback bound to the slot and generation.",
       "error": "A later expiry or stream event ends negotiation."
+    },
+    {
+      "name": "attach_refused",
+      "id": 14,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The proposed peer would exceed an aggregate receive budget. No negotiation I/O is issued.",
+      "ownership": "The host closes its unadmitted stream.",
+      "error": "The configured aggregate budget cannot reserve the advertised windows."
     }
   ],
   "actions_per_event": 3,

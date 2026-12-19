@@ -29,6 +29,14 @@ func main() {
 	control := declaration(3, "control", 1024, 4, 512)
 	ready := wire.Frame{Type: wire.Ready}
 	scenarios := []scenario{
+		{name: "batched receive budgets preserve an app-held delivery", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", lossAfter: true, budget: "all"}},
+		{name: "aggregate payload budget alone", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", lossAfter: true, budget: "payload"}},
+		{name: "aggregate slot budget alone", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", lossAfter: true, budget: "slots"}},
+		{name: "aggregate metadata budget alone", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", lossAfter: true, budget: "metadata"}},
 		{name: "valid HELLO, DECLARE, READY and multipart DATA", manifest: []wire.Frame{control, ready},
 			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi"}},
 		{name: "all-empty DATA", manifest: []wire.Frame{control, ready},
@@ -106,6 +114,7 @@ type dataScenario struct {
 	lossAfter     bool
 	stale         bool
 	repeatRelease bool
+	budget        string
 }
 
 func replay(nativeRunner string, test scenario) error {
@@ -148,7 +157,28 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	const localChannel = 7
 	local := declaration(localChannel, localName, 1024, 4, 512)
 	config := make([]byte, abi.ConfigSize+abi.ConfigDeclarationSize)
-	binary.LittleEndian.PutUint32(config[abi.ConfigConnectionSlots:], 2)
+	const otherSlot, otherGeneration = 0, 24
+	const refusedSlot, refusedGeneration = 2, 19
+	peerSlots := uint32(2)
+	payloadLimit, slotLimit, metadataLimit := uint32(1<<20), uint32(64), uint32(1<<16)
+	budget := test.data != nil && test.data.budget != ""
+	if budget {
+		peerSlots = 3
+		limit := test.data.budget
+		if limit == "all" || limit == "payload" {
+			payloadLimit = 2048
+		}
+		if limit == "all" || limit == "slots" {
+			slotLimit = 8
+		}
+		if limit == "all" || limit == "metadata" {
+			metadataLimit = 8 * abi.ActionDeliverMaxPayloadBytes
+		}
+	}
+	binary.LittleEndian.PutUint32(config[abi.ConfigConnectionSlots:], peerSlots)
+	binary.LittleEndian.PutUint32(config[abi.ConfigReceivePayloadLow:], payloadLimit)
+	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveSlotsLow:], slotLimit)
+	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveMetadataLow:], metadataLimit)
 	binary.LittleEndian.PutUint32(config[abi.ConfigDeclarationCount:], 1)
 	binary.LittleEndian.PutUint32(config[abi.ConfigNegotiationTimeoutMicros:], timeoutMicros)
 	entry := config[abi.ConfigSize:]
@@ -168,10 +198,21 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	if test.badConfig {
 		return expectStatus(output, abi.ErrorConfig)
 	}
-	if err := writeEvent(input, abi.EventAttach, 0, nil, scenario{}); err != nil {
+	var actionCount int32 = 3
+	if budget {
+		events := make([]byte, 0, 3*abi.RecordSize)
+		for _, peer := range [][2]uint32{{slot, generation}, {otherSlot, otherGeneration}, {refusedSlot, refusedGeneration}} {
+			event := eventRecord(abi.EventAttach, 0, peer[0], peer[1], 0, scenario{})
+			events = append(events, event[:]...)
+		}
+		if err := writeBatch(input, 0, events, nil); err != nil {
+			return err
+		}
+		actionCount = 7
+	} else if err := writeEvent(input, abi.EventAttach, 0, nil, scenario{}); err != nil {
 		return err
 	}
-	if err := expectStatus(output, 3); err != nil {
+	if err := expectStatus(output, actionCount); err != nil {
 		return err
 	}
 	header, err := request(output, abi.ActionReadHeader, 12)
@@ -192,6 +233,14 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	}
 	if deadline != timeoutMicros+1 {
 		return fmt.Errorf("negotiation deadline %d, want %d", deadline, timeoutMicros+1)
+	}
+	if budget {
+		if _, _, err := attachedActions(output, outboundHello, otherSlot, otherGeneration); err != nil {
+			return err
+		}
+		if err := signalFor(output, abi.ActionAttachRefused, refusedSlot, refusedGeneration); err != nil {
+			return err
+		}
 	}
 	if test.timer != "" && test.timer != "ready" {
 		return exerciseDeadline(input, output, deadline, outboundHello, test.timer)
@@ -454,6 +503,10 @@ func readAttach(output io.Reader, hello []byte, peerSlot, peerGeneration uint32)
 	if err := expectStatus(output, 3); err != nil {
 		return 0, 0, err
 	}
+	return attachedActions(output, hello, peerSlot, peerGeneration)
+}
+
+func attachedActions(output io.Reader, hello []byte, peerSlot, peerGeneration uint32) (uint32, uint32, error) {
 	read, err := requestFor(output, abi.ActionReadHeader, 12, peerSlot, peerGeneration)
 	if err != nil {
 		return 0, 0, err
@@ -596,6 +649,17 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 			return err
 		}
 	}
+	if test.budget != "" {
+		if err := writeEvent(input, abi.EventPayloadComplete, operation, completion[:], scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return err
+		}
+		if err := budgetAttach(input, output, 2, 20, false); err != nil {
+			return err
+		}
+	}
 	host, ok = ledger.Bytes(handle)
 	if !ok || string(host) != test.payload {
 		return fmt.Errorf("application buffer expired before release")
@@ -605,6 +669,17 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	}
 	if err := releaseBuffer(output, &ledger, handle, test.lossAfter); err != nil {
 		return err
+	}
+	if test.budget != "" {
+		if err := budgetAttach(input, output, 2, 21, true); err != nil {
+			return err
+		}
+		if err := closePeerFor(input, output, 2, 21, abi.CloseCanceled, abi.CloseCanceled); err != nil {
+			return err
+		}
+		if err := closePeerFor(input, output, 0, 24, abi.CloseCanceled, abi.CloseCanceled); err != nil {
+			return err
+		}
 	}
 	if _, ok := ledger.Bytes(handle); ok || ledger.Release(handle) {
 		return fmt.Errorf("released host buffer is still live")
@@ -621,6 +696,24 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 		return err
 	}
 	return expectStatus(output, abi.ErrorBatch)
+}
+
+func budgetAttach(input io.Writer, output io.Reader, peerSlot, peerGeneration uint32, admitted bool) error {
+	if err := writeEventFor(input, abi.EventAttach, 0, peerSlot, peerGeneration, nil, scenario{}); err != nil {
+		return err
+	}
+	if !admitted {
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		return signalFor(output, abi.ActionAttachRefused, peerSlot, peerGeneration)
+	}
+	hello, err := wire.HelloFrame().AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	_, _, err = readAttach(output, hello, peerSlot, peerGeneration)
+	return err
 }
 
 func closePeer(input io.Writer, output io.Reader) error {
@@ -818,17 +911,28 @@ func writeEventFor(input io.Writer, kind, operation, peerSlot, peerGeneration ui
 }
 
 func writeTimedEvent(input io.Writer, kind, operation, peerSlot, peerGeneration uint32, data []byte, test scenario, now uint64) error {
+	record := eventRecord(kind, operation, peerSlot, peerGeneration, uint32(len(data)), test)
+	return writeBatch(input, now, record[:], data)
+}
+
+func eventRecord(kind, operation, peerSlot, peerGeneration, size uint32, test scenario) [abi.RecordSize]byte {
 	var record [abi.RecordSize]byte
 	binary.LittleEndian.PutUint32(record[abi.RecordKind:], kind)
 	binary.LittleEndian.PutUint32(record[abi.RecordOperationID:], operation)
 	binary.LittleEndian.PutUint32(record[abi.RecordConnectionSlot:], peerSlot)
 	binary.LittleEndian.PutUint32(record[abi.RecordGeneration:], peerGeneration)
-	binary.LittleEndian.PutUint32(record[abi.RecordMetadataBytes:], uint32(len(data)))
+	binary.LittleEndian.PutUint32(record[abi.RecordMetadataBytes:], size)
 	if test.abiOffset != 0 {
 		binary.LittleEndian.PutUint32(record[test.abiOffset:], test.abiValue)
 	}
+	return record
+}
+
+func writeBatch(input io.Writer, now uint64, records, metadata []byte) error {
 	prefix := binary.LittleEndian.AppendUint64(nil, now)
-	_, err := input.Write(append(append(prefix, record[:]...), data...))
+	prefix = binary.LittleEndian.AppendUint32(prefix, uint32(len(records)/abi.RecordSize))
+	prefix = binary.LittleEndian.AppendUint32(prefix, uint32(len(metadata)))
+	_, err := input.Write(append(append(prefix, records...), metadata...))
 	return err
 }
 
@@ -851,14 +955,18 @@ func readSignal(output io.Reader, kind uint32) error {
 }
 
 func signal(output io.Reader, kind uint32) error {
+	return signalFor(output, kind, slot, generation)
+}
+
+func signalFor(output io.Reader, kind, peerSlot, peerGeneration uint32) error {
 	var record [abi.RecordSize]byte
 	if _, err := io.ReadFull(output, record[:]); err != nil {
 		return err
 	}
 	var expected [abi.RecordSize]byte
 	binary.LittleEndian.PutUint32(expected[abi.RecordKind:], kind)
-	binary.LittleEndian.PutUint32(expected[abi.RecordConnectionSlot:], slot)
-	binary.LittleEndian.PutUint32(expected[abi.RecordGeneration:], generation)
+	binary.LittleEndian.PutUint32(expected[abi.RecordConnectionSlot:], peerSlot)
+	binary.LittleEndian.PutUint32(expected[abi.RecordGeneration:], peerGeneration)
 	if record != expected {
 		return fmt.Errorf("unexpected record for action kind %d: %x", kind, record)
 	}

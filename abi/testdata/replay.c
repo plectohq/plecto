@@ -49,33 +49,34 @@ int main(void) {
 
     uint64_t now = 0;
     for (;;) {
-        uint8_t time_bytes[8];
-        size_t count = fread(time_bytes, 1, sizeof(time_bytes), stdin);
+        uint8_t batch[16];
+        size_t count = fread(batch, 1, sizeof(batch), stdin);
         if (count == 0 && feof(stdin)) {
             return 0;
         }
-        if (count != sizeof(time_bytes)) {
+        if (count != sizeof(batch)) {
             return 1;
         }
-        uint64_t supplied = (uint64_t)read_u32(time_bytes + 4) << 32 | read_u32(time_bytes);
+        uint64_t supplied = (uint64_t)read_u32(batch + 4) << 32 | read_u32(batch);
         now = supplied == 0 ? now + 1 : supplied;
-        count = fread(event, 1, PLECTO_ABI_RECORD_SIZE, stdin);
-        uint32_t size = read_u32(event + PLECTO_ABI_RECORD_METADATA_BYTES);
-        if (count != PLECTO_ABI_RECORD_SIZE ||
+        uint32_t event_count = read_u32(batch + 8);
+        uint32_t size = read_u32(batch + 12);
+        if (event_count > PLECTO_ABI_BATCH_SLOTS ||
             size > capacity(PLECTO_ABI_REGION_INPUT_METADATA) ||
+            fread(event, PLECTO_ABI_RECORD_SIZE, event_count, stdin) != event_count ||
             fread(input, 1, size, stdin) != size) {
             fputs("native runner rejected an event\n", stderr);
             return 1;
         }
 
-        int32_t result = step(1, size, (uint32_t)now, (uint32_t)(now >> 32));
+        int32_t result = step(event_count, size, (uint32_t)now, (uint32_t)(now >> 32));
         if (!write_status(result)) {
             return 1;
         }
         if (result < 0) {
             return fflush(stdout) != 0;
         }
-        if (result > PLECTO_ABI_ACTIONS_PER_EVENT || pending() != 0) {
+        if ((uint32_t)result > event_count * PLECTO_ABI_ACTIONS_PER_EVENT || pending() != 0) {
             return 1;
         }
 

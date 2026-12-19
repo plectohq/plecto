@@ -65,3 +65,9 @@ as a low and high word using the time supplied to `step`. The host's timer event
 Expiry at or after that deadline requests abort. It keeps the slot occupied until the host confirms closure.
 Readiness, abort and closure retire the timer. Its later callback produces no action. Early expiry on a live
 negotiation is an ABI error.
+
+Configuration sets separate aggregate receive limits for payload bytes, message slots and metadata bytes.
+Each limit uses low and high words. Before ATTACH can emit negotiation I/O, the core reserves all local
+advertised byte and slot windows for that peer and one bounded metadata descriptor per advertised slot.
+A peer that would exceed any limit gets an attach-refused action. The core returns a peer's reservation
+after confirmed closure and any application-held delivery release.

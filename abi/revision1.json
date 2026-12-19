@@ -37,7 +37,7 @@
       "capacity": 13056
     }
   ],
-  "config_fields": ["connection_slots", "declaration_count", "negotiation_timeout_micros", "receive_payload_low", "receive_payload_high", "receive_slots_low", "receive_slots_high", "receive_metadata_low", "receive_metadata_high"],
+  "config_fields": ["connection_slots", "declaration_count", "negotiation_timeout_micros", "receive_payload_low", "receive_payload_high", "receive_slots_low", "receive_slots_high", "receive_metadata_low", "receive_metadata_high", "assembly_timeout_micros_low", "assembly_timeout_micros_high"],
   "record_fields": ["kind", "flags", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
   "errors": [
     {
@@ -87,9 +87,10 @@
       "name": "payload_complete",
       "id": 4,
       "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
-      "payload_fields": ["buffer_slot", "buffer_generation", "written_bytes"],
-      "legal_state": "A live payload read matches the operation and has written the exact requested bytes.",
-      "ownership": "A successful completion transfers the host buffer to the delivery hold.",
+      "payload_fields": ["buffer_capacity_bytes", "buffer_slot", "buffer_generation", "buffer_offset", "written_bytes"],
+      "max_payload_bytes": 20,
+      "legal_state": "A live fragment read matches its operation, generation-checked buffer, capacity, offset and exact byte count.",
+      "ownership": "Intermediate completions keep the buffer host-owned and pinned. Only a final LAST completion transfers the buffer to delivery. On abort or timeout, the host settles I/O before freeing each incomplete buffer exactly once; delivered buffers remain application-owned.",
       "error": "batch"
     },
     {
@@ -98,7 +99,7 @@
       "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
       "payload_fields": ["reason"],
       "legal_state": "The host has settled all outstanding I/O on the named generation and reports a transport reason.",
-      "ownership": "Application-held deliveries remain owned by the application. The host disposes of incomplete reads.",
+      "ownership": "The host reports closure only after settling reads and timer callbacks. It frees each incomplete buffer exactly once and leaves delivered buffers application-owned.",
       "error": "batch"
     },
     {
@@ -118,6 +119,15 @@
       "legal_state": "The host timer reached the published monotonic deadline for a live negotiation.",
       "ownership": "Expiry requests abort. The host must still confirm termination of stream operations.",
       "error": "Early expiry is a batch error. Expiry after readiness, abort or retirement is ignored."
+    },
+    {
+      "name": "assembly_expired",
+      "id": 8,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id"],
+      "payload_fields": [],
+      "legal_state": "The fixed deadline token, generation and local channel identify a live incomplete message whose absolute deadline has elapsed.",
+      "ownership": "Expiry requests stream abort. The host settles outstanding I/O before releasing incomplete buffers; stale tokens are ignored.",
+      "error": "An early expiry for the current token is a batch error."
     }
   ],
   "actions": [
@@ -144,8 +154,8 @@
       "id": 3,
       "record_fields": ["kind", "connection_slot", "generation"],
       "payload_fields": [],
-      "legal_state": "Frame metadata failed validation and its outstanding read was retired.",
-      "ownership": "The host aborts the stream. It owns the stream until transport teardown.",
+      "legal_state": "Frame metadata failed validation, a message deadline expired, or another protocol error retired the stream.",
+      "ownership": "The host cancels all assembly timers for the generation, settles outstanding I/O, and frees each incomplete buffer exactly once before reporting closure. Delivered buffers remain application-owned.",
       "error": "Transport teardown does not revive the failed generation."
     },
     {
@@ -199,9 +209,10 @@
       "name": "read_payload",
       "id": 9,
       "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
-      "payload_fields": ["wanted_bytes"],
-      "legal_state": "The DATA length table and local receive limit permit the entire payload.",
-      "ownership": "The host owns the payload destination. Application bytes stay outside the ABI memory.",
+      "payload_fields": ["buffer_capacity_bytes", "buffer_slot", "buffer_generation", "buffer_offset", "wanted_bytes"],
+      "max_payload_bytes": 20,
+      "legal_state": "The frame size is at most 16 KiB, the message is at most 16 MiB, and channel plus aggregate receive reservations permit this fragment. The aggregate reservation is the configured receive_payload budget applied to declared channel windows.",
+      "ownership": "FIRST uses buffer_slot UINT32_MAX and generation 0 to request one bounded allocation. Continuations use the returned stable handle and exact offset. The host pins the buffer until final LAST delivery or settled abort. Zero-byte FIRST|LAST reserves an empty buffer slot without a stream read.",
       "error": "A transport failure aborts the stream."
     },
     {
@@ -250,6 +261,15 @@
       "legal_state": "The proposed peer would exceed an aggregate receive budget. No negotiation I/O is issued.",
       "ownership": "The host closes its unadmitted stream.",
       "error": "The configured aggregate budget cannot reserve the advertised windows."
+    },
+    {
+      "name": "assembly_deadline",
+      "id": 15,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["micros_low", "micros_high"],
+      "legal_state": "The host schedules the fixed absolute deadline for one incomplete message on a local channel.",
+      "ownership": "The operation ID is the timer token. A zero deadline cancels that token. Fragments do not refresh the deadline; callbacks must match slot, generation, channel and token.",
+      "error": "Timeout aborts the connection and settles I/O before incomplete buffers are freed."
     }
   ],
   "actions_per_event": 3,

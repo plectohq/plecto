@@ -29,6 +29,53 @@ func main() {
 	control := declaration(3, "control", 1024, 4, 512)
 	ready := wire.Frame{Type: wire.Ready}
 	scenarios := []scenario{
+		{name: "fragmented receive keeps per-channel state and transfers only on LAST", manifest: []wire.Frame{
+			declaration(3, "control", 1024, 4, 512), declaration(9, "preview", 1024, 4, 512), ready,
+		}, localManifest: []wire.Frame{
+			declaration(7, "control", 1024, 4, 512), declaration(11, "preview", 1024, 4, 512),
+		}, fragments: true},
+		{name: "fragment rejects early LAST before allocating", manifest: []wire.Frame{control, ready},
+			fragmentCase: "early-last"},
+		{name: "fragment rejects missing LAST at declared total", manifest: []wire.Frame{control, ready},
+			fragmentCase: "missing-last"},
+		{name: "fragment completion rejects a changed continuation handle", manifest: []wire.Frame{control, ready},
+			fragmentCase: "wrong-handle"},
+		{name: "fragment completion rejects a changed continuation offset", manifest: []wire.Frame{control, ready},
+			fragmentCase: "wrong-offset"},
+		{name: "fragment completion rejects a changed buffer generation", manifest: []wire.Frame{control, ready},
+			fragmentCase: "wrong-generation"},
+		{name: "fragment completion rejects a changed buffer capacity", manifest: []wire.Frame{control, ready},
+			fragmentCase: "wrong-capacity"},
+		{name: "fragment completion rejects an inexact written byte count", manifest: []wire.Frame{control, ready},
+			fragmentCase: "wrong-written"},
+		{name: "continuation rejects early LAST", manifest: []wire.Frame{control, ready},
+			fragmentCase: "early-continuation-last"},
+		{name: "continuation rejects a missing LAST at the declared total", manifest: []wire.Frame{control, ready},
+			fragmentCase: "missing-continuation-last"},
+		{name: "assembly expiry settles and releases one late read", manifest: []wire.Frame{control, ready},
+			fragmentCase: "timeout"},
+		{name: "closed incomplete read cannot affect a reused generation", manifest: []wire.Frame{control, ready},
+			fragmentCase: "close-reuse"},
+		{name: "fragment accepts the maximum wire frame and rejects one byte over",
+			manifest:            []wire.Frame{declaration(3, "control", 16376, 4, 16376), ready},
+			localManifest:       []wire.Frame{declaration(7, "control", 16376, 4, 16376)},
+			receivePayloadLimit: 16376, fragmentCase: "max-frame"},
+		{name: "fragment accepts the declared 16 MiB message ceiling",
+			manifest:            []wire.Frame{declaration(3, "control", 16<<20, 4, 16<<20), ready},
+			localManifest:       []wire.Frame{declaration(7, "control", 16<<20, 4, 16<<20)},
+			receivePayloadLimit: 16 << 20, fragmentCase: "max-message"},
+		{name: "multipart delivery preserves empty parts at the 64-part limit",
+			manifest: []wire.Frame{control, ready}, fragmentCase: "max-parts"},
+		{name: "active assemblies reach their declared aggregate byte window exactly",
+			manifest:            []wire.Frame{declaration(3, "control", 512, 2, 512), declaration(9, "preview", 512, 2, 512), ready},
+			localManifest:       []wire.Frame{declaration(7, "control", 512, 2, 512), declaration(11, "preview", 512, 2, 512)},
+			receivePayloadLimit: 1024, fragmentCase: "aggregate-exact"},
+		{name: "aggregate receive budget rejects one byte below declared windows",
+			manifest:            []wire.Frame{ready},
+			localManifest:       []wire.Frame{declaration(7, "control", 512, 2, 512), declaration(11, "preview", 512, 2, 512)},
+			receivePayloadLimit: 1023, expectAttachRefused: true},
+		{name: "remote message declaration above 16 MiB is rejected",
+			manifest: []wire.Frame{declaration(3, "control", (16<<20)+1, 2, (16<<20)+1)}, abortAt: "body"},
 		{name: "batched peers keep channel matching independent", batchedChannels: true},
 		{name: "partial READY write resumes with the remaining suffix",
 			manifest: []wire.Frame{control, ready}, shortReady: true},
@@ -105,23 +152,27 @@ func main() {
 }
 
 type scenario struct {
-	name            string
-	wireOffset      int
-	wireByte        byte
-	invalidBody     bool
-	abiOffset       int
-	abiValue        uint32
-	manifest        []wire.Frame
-	localManifest   []wire.Frame
-	abortAt         string
-	localFirst      bool
-	shortReady      bool
-	batchedChannels bool
-	badWrite        bool
-	badConfig       bool
-	reuse           bool
-	timer           string
-	data            *dataScenario
+	name                string
+	wireOffset          int
+	wireByte            byte
+	invalidBody         bool
+	abiOffset           int
+	abiValue            uint32
+	manifest            []wire.Frame
+	localManifest       []wire.Frame
+	abortAt             string
+	localFirst          bool
+	shortReady          bool
+	batchedChannels     bool
+	badWrite            bool
+	badConfig           bool
+	reuse               bool
+	timer               string
+	data                *dataScenario
+	fragments           bool
+	fragmentCase        string
+	receivePayloadLimit uint32
+	expectAttachRefused bool
 }
 
 type dataScenario struct {
@@ -202,12 +253,16 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 			metadataLimit = 8 * abi.ActionDeliverMaxPayloadBytes
 		}
 	}
+	if test.receivePayloadLimit != 0 {
+		payloadLimit = test.receivePayloadLimit
+	}
 	binary.LittleEndian.PutUint32(config[abi.ConfigConnectionSlots:], peerSlots)
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceivePayloadLow:], payloadLimit)
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveSlotsLow:], slotLimit)
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveMetadataLow:], metadataLimit)
 	binary.LittleEndian.PutUint32(config[abi.ConfigDeclarationCount:], uint32(len(localManifest)))
 	binary.LittleEndian.PutUint32(config[abi.ConfigNegotiationTimeoutMicros:], timeoutMicros)
+	binary.LittleEndian.PutUint32(config[abi.ConfigAssemblyTimeoutMicrosLow:], timeoutMicros)
 	if test.badConfig {
 		localManifest = append([]wire.Frame(nil), localManifest...)
 		localManifest[0].Body = append([]byte(nil), localManifest[0].Body...)
@@ -242,6 +297,14 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 			return err
 		}
 		actionCount = 7
+	} else if test.expectAttachRefused {
+		if err := writeEvent(input, abi.EventAttach, 0, nil, scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		return signal(output, abi.ActionAttachRefused)
 	} else if err := writeEvent(input, abi.EventAttach, 0, nil, scenario{}); err != nil {
 		return err
 	}
@@ -401,6 +464,12 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 			return nil
 		}
 	}
+	if test.fragments {
+		return exchangeFragments(input, output, dataOp)
+	}
+	if test.fragmentCase != "" {
+		return exchangeFragmentControl(input, output, dataOp, test.fragmentCase)
+	}
 	if test.timer == "ready" {
 		if err := timerEvent(input, generation, deadline); err != nil {
 			return err
@@ -424,6 +493,7 @@ func exchangeBatchedChannels(input io.Writer, output io.Reader) error {
 	binary.LittleEndian.PutUint32(config[abi.ConfigConnectionSlots:], 2)
 	binary.LittleEndian.PutUint32(config[abi.ConfigDeclarationCount:], 1)
 	binary.LittleEndian.PutUint32(config[abi.ConfigNegotiationTimeoutMicros:], timeoutMicros)
+	binary.LittleEndian.PutUint32(config[abi.ConfigAssemblyTimeoutMicrosLow:], timeoutMicros)
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceivePayloadLow:], 1<<20)
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveSlotsLow:], 64)
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveMetadataLow:], 1<<16)
@@ -875,8 +945,15 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	if test.abort == "table" {
 		return readSignal(output, abi.ActionAbortStream)
 	}
-	if err := expectStatus(output, 1); err != nil {
+	if err := expectStatus(output, 2); err != nil {
 		return err
+	}
+	timer, deadline, err := readAssemblyDeadlineAction(output, channel, false)
+	if err != nil {
+		return err
+	}
+	if deadline <= timeoutMicros {
+		return fmt.Errorf("assembly deadline %d, want an absolute time after %d", deadline, timeoutMicros)
 	}
 	var record [abi.RecordSize]byte
 	var span [abi.ActionReadPayloadSize]byte
@@ -892,9 +969,17 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	if _, err := io.ReadFull(output, span[:]); err != nil {
 		return err
 	}
+	capacity := binary.LittleEndian.Uint32(span[abi.ActionReadPayloadBufferCapacityBytes:])
+	bufferSlot := binary.LittleEndian.Uint32(span[abi.ActionReadPayloadBufferSlot:])
+	bufferGeneration := binary.LittleEndian.Uint32(span[abi.ActionReadPayloadBufferGeneration:])
+	bufferOffset := binary.LittleEndian.Uint32(span[abi.ActionReadPayloadBufferOffset:])
 	wanted := binary.LittleEndian.Uint32(span[abi.ActionReadPayloadWantedBytes:])
 	if wanted > 512 || int(wanted) != len(raw[payloadStart:]) {
 		return fmt.Errorf("payload request wants %d bytes, producer has %d", wanted, len(raw[payloadStart:]))
+	}
+	if capacity != wanted || bufferSlot != ^uint32(0) || bufferGeneration != 0 || bufferOffset != 0 {
+		return fmt.Errorf("unexpected FIRST buffer allocation request: capacity=%d slot=%d generation=%d offset=%d",
+			capacity, bufferSlot, bufferGeneration, bufferOffset)
 	}
 	operation := binary.LittleEndian.Uint32(record[abi.RecordOperationID:])
 	var ledger buffer.Ledger
@@ -920,8 +1005,10 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 		operation++
 	}
 	var completion [abi.EventPayloadCompleteSize]byte
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferCapacityBytes:], capacity)
 	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferSlot:], handle.Slot)
 	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferGeneration:], handle.Generation)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferOffset:], bufferOffset)
 	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteWrittenBytes:], wanted)
 	if err := writeEvent(input, abi.EventPayloadComplete, operation, completion[:], scenario{}); err != nil {
 		return err
@@ -935,7 +1022,17 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 		}
 		return expectStatus(output, abi.ErrorBatch)
 	}
-	delivery, err := readDelivery(output, handle, wanted, channel, test.lengths)
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	canceledTimer, _, err := readAssemblyDeadlineAction(output, channel, true)
+	if err != nil {
+		return err
+	}
+	if canceledTimer != timer {
+		return fmt.Errorf("assembly cancellation token %d, want %d", canceledTimer, timer)
+	}
+	delivery, err := readDeliveryAction(output, handle, wanted, channel, test.lengths)
 	if err != nil {
 		return err
 	}
@@ -1007,6 +1104,899 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	return expectStatus(output, abi.ErrorBatch)
 }
 
+type fragmentState struct {
+	handle   buffer.Handle
+	capacity uint32
+	offset   uint32
+	lengths  []uint32
+	timer    uint32
+	deadline uint64
+	delivery uint32
+}
+
+func exchangeFragments(input io.Writer, output io.Reader, header uint32) error {
+	var ledger buffer.Ledger
+	stateA := &fragmentState{lengths: []uint32{3, 2}}
+	stateB := &fragmentState{lengths: []uint32{2}}
+	var err error
+
+	header, err = receiveFragment(input, output, header, 7, wire.First, stateA, &ledger, "ab")
+	if err != nil {
+		return fmt.Errorf("channel A FIRST: %w", err)
+	}
+	header, err = receiveFragment(input, output, header, 11, wire.First, stateB, &ledger, "x")
+	if err != nil {
+		return fmt.Errorf("channel B interleaved FIRST: %w", err)
+	}
+	header, err = receiveFragment(input, output, header, 7, 0, stateA, &ledger, "cd")
+	if err != nil {
+		return fmt.Errorf("channel A middle fragment: %w", err)
+	}
+	stateB, err = receiveFinalFragment(input, output, header, 11, wire.Last, stateB, &ledger, "y")
+	if err != nil {
+		return fmt.Errorf("channel B LAST: %w", err)
+	}
+	header, err = releaseFragment(input, output, stateB, &ledger)
+	if err != nil {
+		return err
+	}
+	stateA, err = receiveFinalFragment(input, output, header, 7, wire.Last, stateA, &ledger, "e")
+	if err != nil {
+		return fmt.Errorf("channel A LAST: %w", err)
+	}
+	if got, ok := ledger.Bytes(stateA.handle); !ok || string(got) != "abcde" {
+		return fmt.Errorf("channel A delivered bytes %q, want abcde", got)
+	}
+	header, err = releaseFragment(input, output, stateA, &ledger)
+	if err != nil {
+		return err
+	}
+	replacement := &fragmentState{lengths: []uint32{2}}
+	header, err = receiveFragment(input, output, header, 7, wire.First, replacement, &ledger, "z")
+	if err != nil {
+		return fmt.Errorf("replacement channel A FIRST: %w", err)
+	}
+	if replacement.deadline <= stateA.deadline {
+		return fmt.Errorf("replacement deadline %d did not follow old deadline %d",
+			replacement.deadline, stateA.deadline)
+	}
+	if err := staleAssemblyExpiry(input, output, stateA.timer, 7, stateA.deadline); err != nil {
+		return err
+	}
+	replacement, err = receiveFinalFragment(input, output, header, 7, wire.Last, replacement, &ledger, "!")
+	if err != nil {
+		return fmt.Errorf("replacement channel A LAST: %w", err)
+	}
+	if got, ok := ledger.Bytes(replacement.handle); !ok || string(got) != "z!" {
+		return fmt.Errorf("replacement channel A bytes %q, want z!", got)
+	}
+	header, err = releaseFragment(input, output, replacement, &ledger)
+	if err != nil {
+		return err
+	}
+	if err := exchangeEmptyMessage(input, output, header, 7); err != nil {
+		return err
+	}
+	return nil
+}
+
+func receiveFragment(input io.Writer, output io.Reader, header, channel uint32, flags uint8,
+	state *fragmentState, ledger *buffer.Ledger, chunk string) (uint32, error) {
+	raw, err := fragmentFrame(channel, flags, state.lengths, chunk)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return 0, err
+	}
+	payloadStart := 12
+	if flags&wire.First != 0 {
+		prefix, err := readRequest(output, abi.ActionReadDataMetadata, 4)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, prefix, raw[payloadStart:payloadStart+4], scenario{}); err != nil {
+			return 0, err
+		}
+		payloadStart += 4
+		tableSize := uint32(4 * len(state.lengths))
+		table, err := readRequest(output, abi.ActionReadDataMetadata, tableSize)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, table, raw[payloadStart:payloadStart+int(tableSize)], scenario{}); err != nil {
+			return 0, err
+		}
+		payloadStart += int(tableSize)
+	}
+	if flags&wire.First != 0 {
+		if err := expectStatus(output, 2); err != nil {
+			return 0, err
+		}
+		state.timer, state.deadline, err = readAssemblyDeadlineAction(output, channel, false)
+		if err != nil {
+			return 0, err
+		}
+		total := sumLengths(state.lengths)
+		state.capacity = total
+	} else if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	operation, capacity, offset, wanted, slot, gen, err := readPayloadAction(output, channel)
+	if err != nil {
+		return 0, err
+	}
+	if capacity != state.capacity || offset != state.offset || wanted != uint32(len(chunk)) {
+		return 0, fmt.Errorf("fragment request capacity/offset/size %d/%d/%d, want %d/%d/%d",
+			capacity, offset, wanted, state.capacity, state.offset, len(chunk))
+	}
+	if flags&wire.First != 0 {
+		if slot != ^uint32(0) || gen != 0 || offset != 0 {
+			return 0, fmt.Errorf("FIRST did not request a fresh host buffer")
+		}
+		state.handle, err = adoptBuffer(ledger, capacity)
+		if err != nil {
+			return 0, err
+		}
+	} else if slot != state.handle.Slot || gen != state.handle.Generation {
+		return 0, fmt.Errorf("continuation changed host buffer handle")
+	}
+	if err := writeFragmentBytes(ledger, state.handle, offset, chunk); err != nil {
+		return 0, err
+	}
+	if err := completePayloadFragment(input, operation, state, wanted); err != nil {
+		return 0, err
+	}
+	state.offset += wanted
+	if flags&wire.Last != 0 {
+		return 0, fmt.Errorf("receiveFragment requires a non-LAST frame")
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, err
+	}
+	return request(output, abi.ActionReadHeader, 12)
+}
+
+func receiveFinalFragment(input io.Writer, output io.Reader, header, channel uint32, flags uint8,
+	state *fragmentState, ledger *buffer.Ledger, chunk string) (*fragmentState, error) {
+	raw, err := fragmentFrame(channel, flags, nil, chunk)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return nil, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return nil, err
+	}
+	operation, capacity, offset, wanted, slot, gen, err := readPayloadAction(output, channel)
+	if err != nil {
+		return nil, err
+	}
+	if capacity != state.capacity || offset != state.offset || wanted != uint32(len(chunk)) ||
+		slot != state.handle.Slot || gen != state.handle.Generation {
+		return nil, fmt.Errorf("LAST request changed capacity, offset, length, or host handle")
+	}
+	if err := writeFragmentBytes(ledger, state.handle, offset, chunk); err != nil {
+		return nil, err
+	}
+	if err := completePayloadFragment(input, operation, state, wanted); err != nil {
+		return nil, err
+	}
+	state.offset += wanted
+	if state.offset != state.capacity {
+		return nil, fmt.Errorf("LAST ended at %d of %d bytes", state.offset, state.capacity)
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return nil, err
+	}
+	cancelToken, _, err := readAssemblyDeadlineAction(output, channel, true)
+	if err != nil {
+		return nil, err
+	}
+	if cancelToken != state.timer {
+		return nil, fmt.Errorf("assembly cancellation token %d, want %d", cancelToken, state.timer)
+	}
+	delivery, err := readDeliveryAction(output, state.handle, state.capacity, channel, state.lengths)
+	if err != nil {
+		return nil, err
+	}
+	state.delivery = delivery
+	return state, nil
+}
+
+func fragmentFrame(channel uint32, flags uint8, lengths []uint32, chunk string) ([]byte, error) {
+	body := make([]byte, 0, 4+4*len(lengths)+len(chunk))
+	if flags&wire.First != 0 {
+		body = binary.BigEndian.AppendUint16(body, uint16(len(lengths)))
+		body = binary.BigEndian.AppendUint16(body, 0)
+		for _, length := range lengths {
+			body = binary.BigEndian.AppendUint32(body, length)
+		}
+	}
+	body = append(body, chunk...)
+	return (wire.Frame{Type: wire.Data, Flags: flags, Channel: channel, Body: body}).AppendTo(nil)
+}
+
+func sumLengths(lengths []uint32) uint32 {
+	var total uint32
+	for _, length := range lengths {
+		total += length
+	}
+	return total
+}
+
+func adoptBuffer(ledger *buffer.Ledger, capacity uint32) (buffer.Handle, error) {
+	handle, ok := ledger.Adopt(make([]byte, capacity))
+	if !ok {
+		return buffer.Handle{}, fmt.Errorf("host ledger rejected bounded assembly buffer")
+	}
+	return handle, nil
+}
+
+func writeFragmentBytes(ledger *buffer.Ledger, handle buffer.Handle, offset uint32, chunk string) error {
+	data, ok := ledger.Bytes(handle)
+	if !ok || uint64(offset)+uint64(len(chunk)) > uint64(len(data)) {
+		return fmt.Errorf("host buffer does not cover fragment offset and size")
+	}
+	copy(data[offset:], chunk)
+	return nil
+}
+
+func completePayloadFragment(input io.Writer, operation uint32, state *fragmentState, wanted uint32) error {
+	var completion [abi.EventPayloadCompleteSize]byte
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferCapacityBytes:], state.capacity)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferSlot:], state.handle.Slot)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferGeneration:], state.handle.Generation)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferOffset:], state.offset)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteWrittenBytes:], wanted)
+	return writeEvent(input, abi.EventPayloadComplete, operation, completion[:], scenario{})
+}
+
+func readPayloadAction(output io.Reader, channel uint32) (uint32, uint32, uint32, uint32, uint32, uint32, error) {
+	var record [abi.RecordSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return 0, 0, 0, 0, 0, 0, err
+	}
+	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != abi.ActionReadPayload ||
+		binary.LittleEndian.Uint32(record[abi.RecordLocalChannelID:]) != channel ||
+		binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:]) != abi.ActionReadPayloadSize {
+		return 0, 0, 0, 0, 0, 0, fmt.Errorf("unexpected fragment request record: %x", record)
+	}
+	var metadata [abi.ActionReadPayloadSize]byte
+	if _, err := io.ReadFull(output, metadata[:]); err != nil {
+		return 0, 0, 0, 0, 0, 0, err
+	}
+	return binary.LittleEndian.Uint32(record[abi.RecordOperationID:]),
+		binary.LittleEndian.Uint32(metadata[abi.ActionReadPayloadBufferCapacityBytes:]),
+		binary.LittleEndian.Uint32(metadata[abi.ActionReadPayloadBufferOffset:]),
+		binary.LittleEndian.Uint32(metadata[abi.ActionReadPayloadWantedBytes:]),
+		binary.LittleEndian.Uint32(metadata[abi.ActionReadPayloadBufferSlot:]),
+		binary.LittleEndian.Uint32(metadata[abi.ActionReadPayloadBufferGeneration:]), nil
+}
+
+func readAssemblyDeadlineAction(output io.Reader, channel uint32, cancel bool) (uint32, uint64, error) {
+	var record [abi.RecordSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return 0, 0, err
+	}
+	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != abi.ActionAssemblyDeadline ||
+		binary.LittleEndian.Uint32(record[abi.RecordConnectionSlot:]) != slot ||
+		binary.LittleEndian.Uint32(record[abi.RecordGeneration:]) != generation ||
+		binary.LittleEndian.Uint32(record[abi.RecordLocalChannelID:]) != channel ||
+		binary.LittleEndian.Uint32(record[abi.RecordOperationID:]) == 0 ||
+		binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:]) != abi.ActionAssemblyDeadlineSize {
+		return 0, 0, fmt.Errorf("unexpected assembly deadline record: %x", record)
+	}
+	var metadata [abi.ActionAssemblyDeadlineSize]byte
+	if _, err := io.ReadFull(output, metadata[:]); err != nil {
+		return 0, 0, err
+	}
+	deadline := uint64(binary.LittleEndian.Uint32(metadata[abi.ActionAssemblyDeadlineMicrosHigh:]))<<32 |
+		uint64(binary.LittleEndian.Uint32(metadata[abi.ActionAssemblyDeadlineMicrosLow:]))
+	if cancel != (deadline == 0) {
+		return 0, 0, fmt.Errorf("assembly deadline %d, cancel=%v", deadline, cancel)
+	}
+	return binary.LittleEndian.Uint32(record[abi.RecordOperationID:]), deadline, nil
+}
+
+func releaseFragment(input io.Writer, output io.Reader, state *fragmentState, ledger *buffer.Ledger) (uint32, error) {
+	if err := writeEvent(input, abi.EventDeliveryReleased, state.delivery, nil, scenario{}); err != nil {
+		return 0, err
+	}
+	header, err := releaseBuffer(output, ledger, state.handle, false)
+	if err != nil {
+		return 0, err
+	}
+	if stateA, ok := ledger.Bytes(state.handle); ok || ledger.Release(state.handle) {
+		return 0, fmt.Errorf("released assembly buffer remains live: %v", stateA != nil)
+	}
+	return header, nil
+}
+
+func staleAssemblyExpiry(input io.Writer, output io.Reader, token, channel uint32, deadline uint64) error {
+	var record [abi.RecordSize]byte
+	binary.LittleEndian.PutUint32(record[abi.RecordKind:], abi.EventAssemblyExpired)
+	binary.LittleEndian.PutUint32(record[abi.RecordOperationID:], token)
+	binary.LittleEndian.PutUint32(record[abi.RecordConnectionSlot:], slot)
+	binary.LittleEndian.PutUint32(record[abi.RecordGeneration:], generation)
+	binary.LittleEndian.PutUint32(record[abi.RecordLocalChannelID:], channel)
+	if err := writeBatch(input, deadline, record[:], nil); err != nil {
+		return err
+	}
+	return expectStatus(output, 0)
+}
+
+func exchangeEmptyMessage(input io.Writer, output io.Reader, header, channel uint32) error {
+	raw, err := fragmentFrame(channel, wire.First|wire.Last, []uint32{0}, "")
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return err
+	}
+	prefix, err := readRequest(output, abi.ActionReadDataMetadata, 4)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, prefix, raw[12:16], scenario{}); err != nil {
+		return err
+	}
+	table, err := readRequest(output, abi.ActionReadDataMetadata, 4)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, table, raw[16:20], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	timer, _, err := readAssemblyDeadlineAction(output, channel, false)
+	if err != nil {
+		return err
+	}
+	operation, capacity, offset, wanted, bufferSlot, bufferGeneration, err := readPayloadAction(output, channel)
+	if err != nil {
+		return err
+	}
+	if capacity != 0 || offset != 0 || wanted != 0 || bufferSlot != ^uint32(0) || bufferGeneration != 0 {
+		return fmt.Errorf("empty FIRST|LAST did not reserve an empty host buffer")
+	}
+	var ledger buffer.Ledger
+	handle, err := adoptBuffer(&ledger, 0)
+	if err != nil {
+		return err
+	}
+	state := &fragmentState{handle: handle, capacity: 0, lengths: []uint32{0}}
+	if err := completePayloadFragment(input, operation, state, 0); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	cancelToken, _, err := readAssemblyDeadlineAction(output, channel, true)
+	if err != nil {
+		return err
+	}
+	if cancelToken != timer {
+		return fmt.Errorf("empty assembly cancellation token %d, want %d", cancelToken, timer)
+	}
+	delivery, err := readDeliveryAction(output, handle, 0, channel, []uint32{0})
+	if err != nil {
+		return err
+	}
+	state.delivery = delivery
+	_, err = releaseFragment(input, output, state, &ledger)
+	if err != nil {
+		return err
+	}
+	_ = timer
+	return nil
+}
+
+func exchangeFragmentControl(input io.Writer, output io.Reader, header uint32, control string) error {
+	switch control {
+	case "early-last":
+		return rejectFirstFragment(input, output, header, wire.First|wire.Last, []uint32{3, 2}, "ab")
+	case "missing-last":
+		return rejectFirstFragment(input, output, header, wire.First, []uint32{3, 2}, "abcde")
+	case "wrong-handle", "wrong-offset", "wrong-generation", "wrong-capacity", "wrong-written":
+		var ledger buffer.Ledger
+		state := &fragmentState{lengths: []uint32{3, 2}}
+		header, err := receiveFragment(input, output, header, 7, wire.First, state, &ledger, "ab")
+		if err != nil {
+			return err
+		}
+		return rejectContinuationCompletion(input, output, header, state, &ledger, control)
+	case "early-continuation-last", "missing-continuation-last":
+		var ledger buffer.Ledger
+		state := &fragmentState{lengths: []uint32{3, 2}}
+		header, err := receiveFragment(input, output, header, 7, wire.First, state, &ledger, "ab")
+		if err != nil {
+			return err
+		}
+		flags, chunk := uint8(wire.Last), "cd"
+		if control == "missing-continuation-last" {
+			flags, chunk = 0, "cde"
+		}
+		if err := rejectContinuationFlags(input, output, header, state, &ledger, flags, chunk); err != nil {
+			return err
+		}
+		return nil
+	case "timeout":
+		return expireOutstandingRead(input, output, header)
+	case "close-reuse":
+		return closeBeforeLateCompletion(input, output, header)
+	case "max-frame":
+		return exerciseMaximumFrame(input, output, header)
+	case "max-message":
+		return exerciseMaximumMessage(input, output, header)
+	case "max-parts":
+		lengths := make([]uint32, wire.MaxParts)
+		lengths[17] = 1
+		state := &fragmentState{lengths: lengths}
+		var ledger buffer.Ledger
+		_, err := receiveFinalFirst(input, output, header, 7, state, &ledger, "q")
+		if err != nil {
+			return err
+		}
+		data, ok := ledger.Bytes(state.handle)
+		if !ok || len(data) != 1 || data[0] != 'q' {
+			return fmt.Errorf("64-part delivery lost its nonempty part")
+		}
+		_, err = releaseFragment(input, output, state, &ledger)
+		return err
+	case "aggregate-exact":
+		return exerciseExactAggregate(input, output, header)
+	default:
+		return fmt.Errorf("unknown fragment control %q", control)
+	}
+}
+
+func exerciseMaximumFrame(input io.Writer, output io.Reader, header uint32) error {
+	const size = wire.MaxBodySize - 8
+	state := &fragmentState{lengths: []uint32{size}}
+	var ledger buffer.Ledger
+	header, err := receiveFinalFirst(input, output, header, 7, state, &ledger, strings.Repeat("m", size))
+	if err != nil {
+		return err
+	}
+	if got, ok := ledger.Bytes(state.handle); !ok || len(got) != size || !bytes.Equal(got, bytes.Repeat([]byte{'m'}, size)) {
+		return fmt.Errorf("maximum frame delivery differs from its %d input bytes", size)
+	}
+	header, err = releaseFragment(input, output, state, &ledger)
+	if err != nil {
+		return err
+	}
+	badHeader := make([]byte, abi.WireHeaderBytes)
+	binary.BigEndian.PutUint16(badHeader, 0x504d)
+	badHeader[2] = byte(wire.Data)
+	badHeader[3] = wire.First | wire.Last
+	binary.BigEndian.PutUint32(badHeader[4:], 7)
+	binary.BigEndian.PutUint32(badHeader[8:], wire.MaxBodySize+1)
+	if err := writeEvent(input, abi.EventMetadataRead, header, badHeader, scenario{}); err != nil {
+		return err
+	}
+	return readSignal(output, abi.ActionAbortStream)
+}
+
+func receiveFinalFirst(input io.Writer, output io.Reader, header, channel uint32, state *fragmentState,
+	ledger *buffer.Ledger, chunk string) (uint32, error) {
+	raw, err := fragmentFrame(channel, wire.First|wire.Last, state.lengths, chunk)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return 0, err
+	}
+	prefix, err := readRequest(output, abi.ActionReadDataMetadata, 4)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, prefix, raw[12:16], scenario{}); err != nil {
+		return 0, err
+	}
+	table, err := readRequest(output, abi.ActionReadDataMetadata, uint32(4*len(state.lengths)))
+	if err != nil {
+		return 0, err
+	}
+	payloadStart := 16 + 4*len(state.lengths)
+	if err := writeEvent(input, abi.EventMetadataRead, table, raw[16:payloadStart], scenario{}); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return 0, err
+	}
+	state.timer, state.deadline, err = readAssemblyDeadlineAction(output, channel, false)
+	if err != nil {
+		return 0, err
+	}
+	operation, capacity, offset, wanted, slot, generation, err := readPayloadAction(output, channel)
+	if err != nil {
+		return 0, err
+	}
+	if capacity != sumLengths(state.lengths) || offset != 0 || wanted != uint32(len(chunk)) ||
+		slot != ^uint32(0) || generation != 0 {
+		return 0, fmt.Errorf("maximum FIRST request had unexpected bounds")
+	}
+	state.capacity = capacity
+	state.handle, err = adoptBuffer(ledger, capacity)
+	if err != nil {
+		return 0, err
+	}
+	if err := writeFragmentBytes(ledger, state.handle, 0, chunk); err != nil {
+		return 0, err
+	}
+	if err := completePayloadFragment(input, operation, state, wanted); err != nil {
+		return 0, err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return 0, err
+	}
+	cancelToken, _, err := readAssemblyDeadlineAction(output, channel, true)
+	if err != nil {
+		return 0, err
+	}
+	if cancelToken != state.timer {
+		return 0, fmt.Errorf("maximum FIRST cancellation token %d, want %d", cancelToken, state.timer)
+	}
+	state.offset = wanted
+	state.delivery, err = readDeliveryAction(output, state.handle, state.capacity, channel, state.lengths)
+	if err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+func exerciseMaximumMessage(input io.Writer, output io.Reader, header uint32) error {
+	const total = uint32(16 << 20)
+	state := &fragmentState{lengths: []uint32{total}}
+	var ledger buffer.Ledger
+	chunk := strings.Repeat("m", wire.MaxBodySize-8)
+	var err error
+	header, err = receiveFragment(input, output, header, 7, wire.First, state, &ledger, chunk)
+	if err != nil {
+		return err
+	}
+	fullChunk := strings.Repeat("m", wire.MaxBodySize)
+	for i := 0; i < 1023; i++ {
+		header, err = receiveFragment(input, output, header, 7, 0, state, &ledger, fullChunk)
+		if err != nil {
+			return fmt.Errorf("maximum message continuation %d: %w", i, err)
+		}
+	}
+	state, err = receiveFinalFragment(input, output, header, 7, wire.Last, state, &ledger, "mmmmmmmm")
+	if err != nil {
+		return err
+	}
+	got, ok := ledger.Bytes(state.handle)
+	if !ok || len(got) != int(total) {
+		return fmt.Errorf("maximum message buffer length differs from %d", total)
+	}
+	for i, value := range got {
+		if value != 'm' {
+			return fmt.Errorf("maximum message byte %d is %d, want 'm'", i, value)
+		}
+	}
+	_, err = releaseFragment(input, output, state, &ledger)
+	return err
+}
+
+func exerciseExactAggregate(input io.Writer, output io.Reader, header uint32) error {
+	var ledger buffer.Ledger
+	control := &fragmentState{lengths: []uint32{512}}
+	preview := &fragmentState{lengths: []uint32{512}}
+	header, err := receiveFragment(input, output, header, 7, wire.First, control, &ledger, "c")
+	if err != nil {
+		return err
+	}
+	header, err = receiveFragment(input, output, header, 11, wire.First, preview, &ledger, "p")
+	if err != nil {
+		return err
+	}
+	if err := closePeerFor(input, output, slot, generation, abi.CloseCanceled, abi.CloseCanceled); err != nil {
+		return err
+	}
+	for _, state := range []*fragmentState{control, preview} {
+		if !ledger.Release(state.handle) || ledger.Release(state.handle) {
+			return fmt.Errorf("aggregate assembly handle %d did not release once", state.handle.Slot)
+		}
+	}
+	_ = header
+	return nil
+}
+
+func closeBeforeLateCompletion(input io.Writer, output io.Reader, header uint32) error {
+	state := &fragmentState{lengths: []uint32{3, 2}}
+	raw, err := fragmentFrame(7, wire.First, state.lengths, "ab")
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return err
+	}
+	prefix, err := readRequest(output, abi.ActionReadDataMetadata, 4)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, prefix, raw[12:16], scenario{}); err != nil {
+		return err
+	}
+	table, err := readRequest(output, abi.ActionReadDataMetadata, 8)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, table, raw[16:24], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	state.timer, state.deadline, err = readAssemblyDeadlineAction(output, 7, false)
+	if err != nil {
+		return err
+	}
+	operation, capacity, offset, wanted, bufferSlot, bufferGeneration, err := readPayloadAction(output, 7)
+	if err != nil {
+		return err
+	}
+	if capacity != 5 || offset != 0 || wanted != 2 || bufferSlot != ^uint32(0) || bufferGeneration != 0 {
+		return fmt.Errorf("incomplete FIRST read had unexpected buffer request")
+	}
+	var ledger buffer.Ledger
+	state.handle, err = adoptBuffer(&ledger, capacity)
+	if err != nil {
+		return err
+	}
+	state.capacity = capacity
+	if err := writeFragmentBytes(&ledger, state.handle, 0, "ab"); err != nil {
+		return err
+	}
+	if err := closePeerFor(input, output, slot, generation, abi.CloseCanceled, abi.CloseCanceled); err != nil {
+		return err
+	}
+	if !ledger.Release(state.handle) || ledger.Release(state.handle) {
+		return fmt.Errorf("closed incomplete buffer was not released exactly once")
+	}
+	var late [abi.EventPayloadCompleteSize]byte
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteBufferCapacityBytes:], capacity)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteBufferSlot:], state.handle.Slot)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteBufferGeneration:], state.handle.Generation)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteBufferOffset:], 0)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteWrittenBytes:], wanted)
+	if err := writeEvent(input, abi.EventPayloadComplete, operation, late[:], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return err
+	}
+	newGeneration := uint32(generation + 1)
+	if err := writeEventFor(input, abi.EventAttach, 0, slot, newGeneration, nil, scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 3); err != nil {
+		return err
+	}
+	newHeader, err := requestFor(output, abi.ActionReadHeader, 12, slot, newGeneration)
+	if err != nil {
+		return err
+	}
+	hello, err := wire.HelloFrame().AppendTo(nil)
+	if err != nil {
+		return err
+	}
+	_, _, err = readWriteFor(output, hello, slot, newGeneration)
+	if err != nil {
+		return err
+	}
+	if _, err := readDeadline(output, slot, newGeneration); err != nil {
+		return err
+	}
+	if err := writeEventFor(input, abi.EventPayloadComplete, operation, slot, generation, late[:], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return err
+	}
+	if err := writeEventFor(input, abi.EventMetadataRead, newHeader, slot, newGeneration, hello[:12], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	if _, err := requestFor(output, abi.ActionReadHello, 8, slot, newGeneration); err != nil {
+		return err
+	}
+	if err := closePeerFor(input, output, slot, newGeneration, abi.CloseCanceled, abi.CloseCanceled); err != nil {
+		return err
+	}
+	return nil
+}
+
+func rejectFirstFragment(input io.Writer, output io.Reader, header uint32, flags uint8, lengths []uint32,
+	chunk string) error {
+	raw, err := fragmentFrame(7, flags, lengths, chunk)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return err
+	}
+	prefix, err := readRequest(output, abi.ActionReadDataMetadata, 4)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, prefix, raw[12:16], scenario{}); err != nil {
+		return err
+	}
+	tableSize := 4 * len(lengths)
+	table, err := readRequest(output, abi.ActionReadDataMetadata, uint32(tableSize))
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, table, raw[16:16+tableSize], scenario{}); err != nil {
+		return err
+	}
+	return readSignal(output, abi.ActionAbortStream)
+}
+
+func rejectContinuationCompletion(input io.Writer, output io.Reader, header uint32, state *fragmentState,
+	ledger *buffer.Ledger, control string) error {
+	raw, err := fragmentFrame(7, 0, nil, "cd")
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	operation, capacity, offset, wanted, slot, gen, err := readPayloadAction(output, 7)
+	if err != nil {
+		return err
+	}
+	if capacity != state.capacity || offset != state.offset || wanted != 2 ||
+		slot != state.handle.Slot || gen != state.handle.Generation {
+		return fmt.Errorf("continuation request did not preserve host buffer state")
+	}
+	if err := writeFragmentBytes(ledger, state.handle, offset, "cd"); err != nil {
+		return err
+	}
+	badCapacity, badSlot, badGeneration := capacity, slot, gen
+	badOffset, badWritten := offset, wanted
+	switch control {
+	case "wrong-handle":
+		badSlot = (slot + 1) % buffer.Capacity
+	case "wrong-offset":
+		badOffset++
+	case "wrong-generation":
+		badGeneration++
+	case "wrong-capacity":
+		badCapacity++
+	case "wrong-written":
+		badWritten--
+	}
+	var completion [abi.EventPayloadCompleteSize]byte
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferCapacityBytes:], badCapacity)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferSlot:], badSlot)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferGeneration:], badGeneration)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteBufferOffset:], badOffset)
+	binary.LittleEndian.PutUint32(completion[abi.EventPayloadCompleteWrittenBytes:], badWritten)
+	if err := writeEvent(input, abi.EventPayloadComplete, operation, completion[:], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, abi.ErrorBatch); err != nil {
+		return err
+	}
+	if !ledger.Release(state.handle) || ledger.Release(state.handle) {
+		return fmt.Errorf("invalid completion cleanup did not release the incomplete buffer exactly once")
+	}
+	return nil
+}
+
+func rejectContinuationFlags(input io.Writer, output io.Reader, header uint32, state *fragmentState,
+	ledger *buffer.Ledger, flags uint8, chunk string) error {
+	raw, err := fragmentFrame(7, flags, nil, chunk)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return err
+	}
+	if err := readSignal(output, abi.ActionAbortStream); err != nil {
+		return err
+	}
+	if err := closePeerFor(input, output, slot, generation, abi.CloseCanceled, abi.CloseProtocol); err != nil {
+		return err
+	}
+	if !ledger.Release(state.handle) || ledger.Release(state.handle) {
+		return fmt.Errorf("protocol-aborted incomplete buffer was not released exactly once")
+	}
+	return nil
+}
+
+func expireOutstandingRead(input io.Writer, output io.Reader, header uint32) error {
+	state := &fragmentState{lengths: []uint32{3, 2}}
+	raw, err := fragmentFrame(7, wire.First, state.lengths, "ab")
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, header, raw[:12], scenario{}); err != nil {
+		return err
+	}
+	prefix, err := readRequest(output, abi.ActionReadDataMetadata, 4)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, prefix, raw[12:16], scenario{}); err != nil {
+		return err
+	}
+	table, err := readRequest(output, abi.ActionReadDataMetadata, 8)
+	if err != nil {
+		return err
+	}
+	if err := writeEvent(input, abi.EventMetadataRead, table, raw[16:24], scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	state.timer, state.deadline, err = readAssemblyDeadlineAction(output, 7, false)
+	if err != nil {
+		return err
+	}
+	operation, capacity, offset, wanted, bufferSlot, bufferGeneration, err := readPayloadAction(output, 7)
+	if err != nil {
+		return err
+	}
+	if capacity != 5 || offset != 0 || wanted != 2 || bufferSlot != ^uint32(0) || bufferGeneration != 0 {
+		return fmt.Errorf("outstanding FIRST read had unexpected allocation request")
+	}
+	var ledger buffer.Ledger
+	state.handle, err = adoptBuffer(&ledger, capacity)
+	if err != nil {
+		return err
+	}
+	state.capacity = capacity
+	if err := writeFragmentBytes(&ledger, state.handle, 0, "ab"); err != nil {
+		return err
+	}
+	if err := writeAssemblyExpiry(input, output, state.timer, 7, state.deadline); err != nil {
+		return err
+	}
+	if err := completePayloadFragment(input, operation, state, wanted); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return err
+	}
+	if !ledger.Release(state.handle) || ledger.Release(state.handle) {
+		return fmt.Errorf("timed-out incomplete buffer was not released exactly once after I/O settled")
+	}
+	if err := closePeerFor(input, output, slot, generation, abi.CloseCanceled, abi.CloseTimeout); err != nil {
+		return err
+	}
+	return staleAssemblyExpiry(input, output, state.timer, 7, state.deadline+10)
+}
+
+func writeAssemblyExpiry(input io.Writer, output io.Reader, token, channel uint32, deadline uint64) error {
+	var record [abi.RecordSize]byte
+	binary.LittleEndian.PutUint32(record[abi.RecordKind:], abi.EventAssemblyExpired)
+	binary.LittleEndian.PutUint32(record[abi.RecordOperationID:], token)
+	binary.LittleEndian.PutUint32(record[abi.RecordConnectionSlot:], slot)
+	binary.LittleEndian.PutUint32(record[abi.RecordGeneration:], generation)
+	binary.LittleEndian.PutUint32(record[abi.RecordLocalChannelID:], channel)
+	if err := writeBatch(input, deadline, record[:], nil); err != nil {
+		return err
+	}
+	if err := readSignal(output, abi.ActionAbortStream); err != nil {
+		return err
+	}
+	return nil
+}
+
 func budgetAttach(input io.Writer, output io.Reader, peerSlot, peerGeneration uint32, admitted bool) error {
 	if err := writeEventFor(input, abi.EventAttach, 0, peerSlot, peerGeneration, nil, scenario{}); err != nil {
 		return err
@@ -1061,6 +2051,10 @@ func readDelivery(output io.Reader, handle buffer.Handle, wanted, channel uint32
 	if err := expectStatus(output, 1); err != nil {
 		return 0, err
 	}
+	return readDeliveryAction(output, handle, wanted, channel, lengths)
+}
+
+func readDeliveryAction(output io.Reader, handle buffer.Handle, wanted, channel uint32, lengths []uint32) (uint32, error) {
 	var record [abi.RecordSize]byte
 	if _, err := io.ReadFull(output, record[:]); err != nil {
 		return 0, err

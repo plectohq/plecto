@@ -29,6 +29,18 @@ func main() {
 	control := declaration(3, "control", 1024, 4, 512)
 	ready := wire.Frame{Type: wire.Ready}
 	scenarios := []scenario{
+		{name: "crossed channel IDs match by name and unmatched receive channel is inactive",
+			manifest: []wire.Frame{
+				declaration(3, "preview", 1024, 4, 512),
+				declaration(9, "control", 1024, 4, 512),
+				ready,
+			},
+			localManifest: []wire.Frame{
+				declaration(7, "control", 1024, 4, 512),
+				declaration(11, "preview", 1024, 4, 512),
+				declaration(13, "metrics", 1024, 4, 512),
+			},
+			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", channel: 11, rejectChannel: 13}},
 		{name: "batched receive budgets preserve an app-held delivery", manifest: []wire.Frame{control, ready},
 			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", lossAfter: true, budget: "all"}},
 		{name: "aggregate payload budget alone", manifest: []wire.Frame{control, ready},
@@ -90,20 +102,21 @@ func main() {
 }
 
 type scenario struct {
-	name        string
-	wireOffset  int
-	wireByte    byte
-	invalidBody bool
-	abiOffset   int
-	abiValue    uint32
-	manifest    []wire.Frame
-	abortAt     string
-	localFirst  bool
-	badWrite    bool
-	badConfig   bool
-	reuse       bool
-	timer       string
-	data        *dataScenario
+	name          string
+	wireOffset    int
+	wireByte      byte
+	invalidBody   bool
+	abiOffset     int
+	abiValue      uint32
+	manifest      []wire.Frame
+	localManifest []wire.Frame
+	abortAt       string
+	localFirst    bool
+	badWrite      bool
+	badConfig     bool
+	reuse         bool
+	timer         string
+	data          *dataScenario
 }
 
 type dataScenario struct {
@@ -115,6 +128,8 @@ type dataScenario struct {
 	stale         bool
 	repeatRelease bool
 	budget        string
+	channel       uint32
+	rejectChannel uint32
 }
 
 func replay(nativeRunner string, test scenario) error {
@@ -156,7 +171,11 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	const localName = "control"
 	const localChannel = 7
 	local := declaration(localChannel, localName, 1024, 4, 512)
-	config := make([]byte, abi.ConfigSize+abi.ConfigDeclarationSize)
+	localManifest := test.localManifest
+	if len(localManifest) == 0 {
+		localManifest = []wire.Frame{local}
+	}
+	config := make([]byte, abi.ConfigSize)
 	const otherSlot, otherGeneration = 0, 24
 	const refusedSlot, refusedGeneration = 2, 19
 	peerSlots := uint32(2)
@@ -179,18 +198,24 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceivePayloadLow:], payloadLimit)
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveSlotsLow:], slotLimit)
 	binary.LittleEndian.PutUint32(config[abi.ConfigReceiveMetadataLow:], metadataLimit)
-	binary.LittleEndian.PutUint32(config[abi.ConfigDeclarationCount:], 1)
+	binary.LittleEndian.PutUint32(config[abi.ConfigDeclarationCount:], uint32(len(localManifest)))
 	binary.LittleEndian.PutUint32(config[abi.ConfigNegotiationTimeoutMicros:], timeoutMicros)
-	entry := config[abi.ConfigSize:]
-	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationChannel:], localChannel)
-	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowBytes:], 1024)
-	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowMessages:], 4)
-	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationMessageBytes:], 512)
-	binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationNameBytes:], uint32(len(localName)))
 	if test.badConfig {
-		binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowMessages:], 0)
+		localManifest = append([]wire.Frame(nil), localManifest...)
+		localManifest[0].Body = append([]byte(nil), localManifest[0].Body...)
+		binary.BigEndian.PutUint32(localManifest[0].Body[4:], 0)
 	}
-	config = append(config, localName...)
+	for _, declaration := range localManifest {
+		entry := make([]byte, abi.ConfigDeclarationSize)
+		binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationChannel:], declaration.Channel)
+		binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowBytes:], binary.BigEndian.Uint32(declaration.Body))
+		binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationWindowMessages:], binary.BigEndian.Uint32(declaration.Body[4:]))
+		binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationMessageBytes:], binary.BigEndian.Uint32(declaration.Body[8:]))
+		name := declaration.Body[12:]
+		binary.LittleEndian.PutUint32(entry[abi.ConfigDeclarationNameBytes:], uint32(len(name)))
+		config = append(config, entry...)
+		config = append(config, name...)
+	}
 	prefix := binary.LittleEndian.AppendUint32(nil, uint32(len(config)))
 	if _, err := input.Write(append(prefix, config...)); err != nil {
 		return err
@@ -268,16 +293,34 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	if err := completeWrite(input, resumed, uint32(len(outboundHello)-partial)); err != nil {
 		return err
 	}
-	localDeclaration, err := local.AppendTo(nil)
-	if err != nil {
-		return err
+	localDeclarations := make([][]byte, len(localManifest))
+	for i, declaration := range localManifest {
+		localDeclarations[i], err = declaration.AppendTo(nil)
+		if err != nil {
+			return err
+		}
+	}
+	if len(localDeclarations) == 0 {
+		return fmt.Errorf("local manifest is empty")
 	}
 	if err := expectStatus(output, 1); err != nil {
 		return err
 	}
-	localOp, localBytes, err := readWriteFor(output, localDeclaration, slot, generation)
+	localOp, localBytes, err := readWriteFor(output, localDeclarations[0], slot, generation)
 	if err != nil {
 		return err
+	}
+	for _, expected := range localDeclarations[1:] {
+		if err := completeWrite(input, localOp, uint32(len(localBytes))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		localOp, localBytes, err = readWriteFor(output, expected, slot, generation)
+		if err != nil {
+			return err
+		}
 	}
 	localReady, err := (wire.Frame{Type: wire.Ready}).AppendTo(nil)
 	if err != nil {
@@ -285,7 +328,7 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 	}
 	var readyOp uint32
 	if test.localFirst {
-		readyOp, _, err = issueReady(input, output, localOp, uint32(len(localDeclaration)), localReady, false)
+		readyOp, _, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, false)
 		if err != nil {
 			return err
 		}
@@ -327,14 +370,21 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return nil
 	}
 	if !test.localFirst {
-		readyOp, dataOp, err = issueReady(input, output, localOp, uint32(len(localDeclaration)), localReady, true)
+		readyOp, dataOp, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, true)
 		if err != nil {
 			return err
 		}
 	}
 	if test.data != nil {
-		if err := exchangeData(input, output, dataOp, localChannel, *test.data); err != nil {
+		dataChannel := test.data.channel
+		if dataChannel == 0 {
+			dataChannel = localChannel
+		}
+		if err := exchangeData(input, output, dataOp, dataChannel, *test.data); err != nil {
 			return err
+		}
+		if test.data.rejectChannel != 0 {
+			return nil
 		}
 		if test.data.lossBefore || test.data.lossAfter || test.data.stale || test.data.repeatRelease {
 			return nil
@@ -667,8 +717,22 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	if err := writeEvent(input, abi.EventDeliveryReleased, delivery, nil, scenario{}); err != nil {
 		return err
 	}
-	if err := releaseBuffer(output, &ledger, handle, test.lossAfter); err != nil {
+	nextHeader, err := releaseBuffer(output, &ledger, handle, test.lossAfter)
+	if err != nil {
 		return err
+	}
+	if test.rejectChannel != 0 {
+		unmatched, err := (wire.Frame{
+			Type: wire.Data, Flags: wire.First | wire.Last, Channel: test.rejectChannel,
+			Body: []byte{0, 1, 0, 0, 0, 0, 0, 0},
+		}).AppendTo(nil)
+		if err != nil {
+			return err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, nextHeader, unmatched[:12], scenario{}); err != nil {
+			return err
+		}
+		return readSignal(output, abi.ActionAbortStream)
 	}
 	if test.budget != "" {
 		if err := budgetAttach(input, output, 2, 21, true); err != nil {
@@ -781,38 +845,37 @@ func readDelivery(output io.Reader, handle buffer.Handle, wanted, channel uint32
 	return operation, nil
 }
 
-func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Handle, closed bool) error {
+func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Handle, closed bool) (uint32, error) {
 	count := int32(2)
 	if closed {
 		count = 1
 	}
 	if err := expectStatus(output, count); err != nil {
-		return err
+		return 0, err
 	}
 	var record [abi.RecordSize]byte
 	if _, err := io.ReadFull(output, record[:]); err != nil {
-		return err
+		return 0, err
 	}
 	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != abi.ActionReleaseBuffer ||
 		binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:]) != abi.ActionReleaseBufferSize {
-		return fmt.Errorf("unexpected buffer release: %x", record)
+		return 0, fmt.Errorf("unexpected buffer release: %x", record)
 	}
 	var metadata [abi.ActionReleaseBufferSize]byte
 	if _, err := io.ReadFull(output, metadata[:]); err != nil {
-		return err
+		return 0, err
 	}
 	handle := buffer.Handle{
 		Slot:       binary.LittleEndian.Uint32(metadata[abi.ActionReleaseBufferBufferSlot:]),
 		Generation: binary.LittleEndian.Uint32(metadata[abi.ActionReleaseBufferBufferGeneration:]),
 	}
 	if handle != expected || !ledger.Release(handle) {
-		return fmt.Errorf("buffer release refers to the wrong or expired generation")
+		return 0, fmt.Errorf("buffer release refers to the wrong or expired generation")
 	}
 	if !closed {
-		_, err := request(output, abi.ActionReadHeader, 12)
-		return err
+		return request(output, abi.ActionReadHeader, 12)
 	}
-	return nil
+	return 0, nil
 }
 
 func completeWrite(input io.Writer, operation, written uint32) error {

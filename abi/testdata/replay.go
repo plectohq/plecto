@@ -178,6 +178,8 @@ func main() {
 			fanout: "admission"},
 		{name: "one peer drains its queued sends while another write is partial",
 			fanout: "queued-progress"},
+		{name: "one peer close preserves another peer's queued sends",
+			fanout: "queued-close"},
 		{name: "malformed third fanout event rejects the whole batch before acceptance",
 			fanout: "malformed-third"},
 		{name: "all-empty DATA", manifest: []wire.Frame{control, ready},
@@ -2177,7 +2179,7 @@ func exchangeBatchedChannels(input io.Writer, output io.Reader) error {
 }
 
 func exchangeQueuedPeerProgress(input io.Writer, output io.Reader, peers []outboundTestPeer,
-	localChannel uint32) error {
+	localChannel uint32, closePeerA bool) error {
 	if len(peers) != 2 {
 		return fmt.Errorf("queued peer progress needs two peers, got %d", len(peers))
 	}
@@ -2295,6 +2297,28 @@ func exchangeQueuedPeerProgress(input io.Writer, output io.Reader, peers []outbo
 	if err != nil || cursorA != 7 || !bytes.Equal(suffixA, firstFrameA[7:]) {
 		return fmt.Errorf("peer A partial DATA write lost its suffix: %v", err)
 	}
+	if closePeerA {
+		closeMetadata := binary.LittleEndian.AppendUint32(nil, abi.CloseCanceled)
+		if err := writeEventFor(input, abi.EventTransportClosed, 0,
+			peers[0].slot, peers[0].generation, closeMetadata, scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 5); err != nil {
+			return fmt.Errorf("peer A settled close: %w", err)
+		}
+		if err := releaseFanoutSend(output, &ledger, handle, tokens[0][0], 701, 2, peers[0]); err != nil {
+			return err
+		}
+		if err := releaseFanoutSend(output, &ledger, handle, tokens[0][1], 702, 2, peers[0]); err != nil {
+			return err
+		}
+		if err := readPeerClosedFor(output, peers[0].slot, peers[0].generation, abi.CloseCanceled); err != nil {
+			return err
+		}
+		if _, ok := ledger.Bytes(handle); !ok {
+			return fmt.Errorf("peer A close freed the buffer while peer B still held references")
+		}
+	}
 
 	if err := completeWriteFor(input, firstWrites[1], uint32(len(firstFrameA)),
 		peers[1].slot, peers[1].generation); err != nil {
@@ -2333,50 +2357,59 @@ func exchangeQueuedPeerProgress(input io.Writer, output io.Reader, peers []outbo
 	if err := releaseFanoutSend(output, &ledger, handle, tokens[1][1], 702, 1, peers[1]); err != nil {
 		return err
 	}
-	if _, ok := ledger.Bytes(handle); !ok {
+	if closePeerA {
+		if _, ok := ledger.Bytes(handle); ok {
+			return fmt.Errorf("shared queued-send buffer remained live after all recipients settled")
+		}
+	} else if _, ok := ledger.Bytes(handle); !ok {
 		return fmt.Errorf("peer B releases freed the buffer while peer A still held references")
 	}
 
-	if err := completeWriteFor(input, resumeA, uint32(len(suffixA)), peers[0].slot, peers[0].generation); err != nil {
-		return err
-	}
-	if err := expectStatus(output, 3); err != nil {
-		return err
-	}
-	if err := releaseFanoutSend(output, &ledger, handle, tokens[0][0], 701, 1, peers[0]); err != nil {
-		return err
-	}
-	queuedFrame, err := outboundFrame(peers[0].remoteID, wire.First|wire.Last,
-		[]uint32{uint32(len(data))}, data)
-	if err != nil {
-		return err
-	}
-	queuedWrite, queuedBytes, queuedCursor, err := readDataWriteFor(output, handle, 2, data, 702,
-		queuedFrame, peers[0].slot, peers[0].generation, localChannel)
-	if err != nil || queuedCursor != 0 || !bytes.Equal(queuedBytes, queuedFrame) {
-		return fmt.Errorf("peer A queued DATA action: %v", err)
-	}
-	if err := writeEventFor(input, abi.EventSendWriteStarted, 702,
-		peers[0].slot, peers[0].generation, nil, scenario{}); err != nil {
-		return err
-	}
-	if err := expectStatus(output, 0); err != nil {
-		return err
-	}
-	if err := completeWriteFor(input, queuedWrite, uint32(len(queuedFrame)),
-		peers[0].slot, peers[0].generation); err != nil {
-		return err
-	}
-	if err := expectStatus(output, 2); err != nil {
-		return err
-	}
-	if err := releaseFanoutSend(output, &ledger, handle, tokens[0][1], 702, 1, peers[0]); err != nil {
-		return err
-	}
-	if _, ok := ledger.Bytes(handle); ok {
-		return fmt.Errorf("shared queued-send buffer remained live after all recipients settled")
+	if !closePeerA {
+		if err := completeWriteFor(input, resumeA, uint32(len(suffixA)), peers[0].slot, peers[0].generation); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 3); err != nil {
+			return err
+		}
+		if err := releaseFanoutSend(output, &ledger, handle, tokens[0][0], 701, 1, peers[0]); err != nil {
+			return err
+		}
+		queuedFrame, err := outboundFrame(peers[0].remoteID, wire.First|wire.Last,
+			[]uint32{uint32(len(data))}, data)
+		if err != nil {
+			return err
+		}
+		queuedWrite, queuedBytes, queuedCursor, err := readDataWriteFor(output, handle, 2, data, 702,
+			queuedFrame, peers[0].slot, peers[0].generation, localChannel)
+		if err != nil || queuedCursor != 0 || !bytes.Equal(queuedBytes, queuedFrame) {
+			return fmt.Errorf("peer A queued DATA action: %v", err)
+		}
+		if err := writeEventFor(input, abi.EventSendWriteStarted, 702,
+			peers[0].slot, peers[0].generation, nil, scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return err
+		}
+		if err := completeWriteFor(input, queuedWrite, uint32(len(queuedFrame)),
+			peers[0].slot, peers[0].generation); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 2); err != nil {
+			return err
+		}
+		if err := releaseFanoutSend(output, &ledger, handle, tokens[0][1], 702, 1, peers[0]); err != nil {
+			return err
+		}
+		if _, ok := ledger.Bytes(handle); ok {
+			return fmt.Errorf("shared queued-send buffer remained live after all recipients settled")
+		}
 	}
 	for _, peer := range peers {
+		if closePeerA && peer.slot == peers[0].slot {
+			continue
+		}
 		if err := closePeerFor(input, output, peer.slot, peer.generation,
 			abi.CloseCanceled, abi.CloseCanceled); err != nil {
 			return err
@@ -2426,7 +2459,7 @@ func exchangeOutboundFanout(input io.Writer, output io.Reader, mode string) erro
 		return err
 	}
 	peerWindow, peerMessage := uint32(5), uint32(5)
-	if mode == "queued-progress" {
+	if mode == "queued-progress" || mode == "queued-close" {
 		peerWindow, peerMessage = 4, 4
 	}
 	peers := []outboundTestPeer{
@@ -2434,7 +2467,7 @@ func exchangeOutboundFanout(input io.Writer, output io.Reader, mode string) erro
 		{slot: 1, generation: 42, remote: declaration(3, "control", peerWindow, 2, peerMessage), remoteID: 3},
 		{slot: 2, generation: 43, remote: declaration(5, "control", 4, 2, 4), remoteID: 5},
 	}
-	if mode == "queued-progress" {
+	if mode == "queued-progress" || mode == "queued-close" {
 		peers = peers[:2]
 	}
 	hello, err := wire.HelloFrame().AppendTo(nil)
@@ -2474,8 +2507,8 @@ func exchangeOutboundFanout(input io.Writer, output io.Reader, mode string) erro
 			return fmt.Errorf("fanout peer slot %d negotiation: %w", peer.slot, err)
 		}
 	}
-	if mode == "queued-progress" {
-		return exchangeQueuedPeerProgress(input, output, peers, localChannel)
+	if mode == "queued-progress" || mode == "queued-close" {
+		return exchangeQueuedPeerProgress(input, output, peers, localChannel, mode == "queued-close")
 	}
 
 	data := []byte("hello")

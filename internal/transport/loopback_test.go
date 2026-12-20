@@ -28,9 +28,10 @@ type peerResult struct {
 		Channel uint32   `json:"channel"`
 		Parts   []string `json:"parts"`
 	} `json:"deliveries"`
-	Credits     []string `json:"credits"`
-	Releases    int      `json:"releases"`
-	Allocations []struct {
+	Credits         []string `json:"credits"`
+	ReceivedCredits []string `json:"receivedCredits"`
+	Releases        int      `json:"releases"`
+	Allocations     []struct {
 		Slot       uint32 `json:"slot"`
 		Generation uint32 `json:"generation"`
 		Capacity   uint32 `json:"capacity"`
@@ -39,8 +40,17 @@ type peerResult struct {
 		Slot       uint32 `json:"slot"`
 		Generation uint32 `json:"generation"`
 	} `json:"releaseHandles"`
-	DataFrames  []string `json:"dataFrames"`
-	LiveBuffers int      `json:"liveBuffers"`
+	DataFrames         []string `json:"dataFrames"`
+	SentDataFrames     []string `json:"sentDataFrames"`
+	SendAccepted       bool     `json:"sendAccepted"`
+	SendLocalDone      []uint32 `json:"sendLocalDone"`
+	SendLifecycle      []string `json:"sendLifecycle"`
+	WriteLifecycle     []string `json:"writeLifecycle"`
+	SendReleaseHandles []struct {
+		Slot       uint32 `json:"slot"`
+		Generation uint32 `json:"generation"`
+	} `json:"sendReleaseHandles"`
+	LiveBuffers int `json:"liveBuffers"`
 }
 
 type lockedLog struct {
@@ -132,7 +142,7 @@ func TestGeneratedGoNodeLoopback(t *testing.T) {
 	if err := json.Unmarshal([]byte(resultLine), &result); err != nil {
 		t.Fatalf("invalid Node result record: %v", err)
 	}
-	if len(result.Deliveries) != 2 || result.Releases != 2 || result.LiveBuffers != 0 {
+	if len(result.Deliveries) != 2 || result.Releases != 3 || result.LiveBuffers != 0 {
 		t.Fatalf("Node delivery/release state mismatch: deliveries=%d releases=%d live=%d", len(result.Deliveries), result.Releases, result.LiveBuffers)
 	}
 	if len(result.Allocations) != 2 || len(result.ReleaseHandles) != 2 ||
@@ -150,11 +160,13 @@ func TestGeneratedGoNodeLoopback(t *testing.T) {
 		result.Deliveries[1].Channel != 3 || !equalStrings(result.Deliveries[1].Parts, []string{"hey"}) {
 		t.Fatalf("Node received unexpected channel parts: %#v", result.Deliveries)
 	}
-	if host.credits != 2 || host.localDone != 2 || host.releases != 2 || len(host.buffers) != 0 {
-		t.Fatalf("Go send settlement mismatch: credits=%d localDone=%d releases=%d live=%d", host.credits, host.localDone, host.releases, len(host.buffers))
+	if host.credits != 2 || host.localDone != 2 || host.releases != 3 || len(host.buffers) != 0 {
+		t.Fatalf("Go send settlement mismatch: credits=%d localDone=%d releases=%d live=%d",
+			host.credits, host.localDone, host.releases, len(host.buffers))
 	}
-	if len(host.frames) != 2 || len(result.DataFrames) != 2 || len(result.Credits) != 2 {
-		t.Fatalf("wire frame count mismatch: goDATA=%d nodeDATA=%d credits=%d", len(host.frames), len(result.DataFrames), len(result.Credits))
+	if len(host.frames) != 2 || len(result.DataFrames) != 2 || len(result.Credits) != 2 || len(result.SentDataFrames) != 1 {
+		t.Fatalf("wire frame count mismatch: goDATA=%d nodeDATA=%d credits=%d nodeSent=%d",
+			len(host.frames), len(result.DataFrames), len(result.Credits), len(result.SentDataFrames))
 	}
 	for i, expected := range [][]string{{"hi", ""}, {"hey"}} {
 		if err := checkDataFrame(host.frames[i], 3, expected); err != nil {
@@ -182,6 +194,42 @@ func TestGeneratedGoNodeLoopback(t *testing.T) {
 			binary.BigEndian.Uint32(frame[16:20]) != 1 {
 			t.Fatalf("Node CREDIT %d has unexpected wire fields", i)
 		}
+	}
+	if !result.SendAccepted || len(result.SendReleaseHandles) != 1 || result.SendReleaseHandles[0].Slot != 63 ||
+		result.SendReleaseHandles[0].Generation != 1 || len(result.ReceivedCredits) != 1 ||
+		!equalUint32s(result.SendLocalDone, []uint32{901}) ||
+		!equalStrings(result.SendLifecycle, []string{"local_done", "release"}) ||
+		!equalStrings(result.WriteLifecycle,
+			[]string{"send_started", "read_deferred", "wire_written", "read_serviced", "credit_received", "write_complete_submitted"}) {
+		t.Fatalf("Node send ownership mismatch: accepted=%v done=%v releases=%+v lifecycle=%v write=%v returnedCredits=%d",
+			result.SendAccepted, result.SendLocalDone, result.SendReleaseHandles, result.SendLifecycle,
+			result.WriteLifecycle, len(result.ReceivedCredits))
+	}
+	nodeInbound, err := base64.StdEncoding.DecodeString(result.SentDataFrames[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDataFrame(nodeInbound, 7, []string{"up", ""}); err != nil {
+		t.Fatalf("Node-to-Go DATA frame: %v", err)
+	}
+	if len(host.receiveParts) != 1 || host.receiveChannels[0] != 7 ||
+		!equalStrings(host.receiveParts[0], []string{"up", ""}) ||
+		len(host.receiveAllocations) != 1 || len(host.receiveReleases) != 1 ||
+		host.receiveAllocations[0] != host.receiveReleases[0] || len(host.receiveBuffers) != 0 {
+		t.Fatalf("Go inbound buffer lifecycle mismatch: channels=%v parts=%v allocated=%v released=%v live=%d",
+			host.receiveChannels, host.receiveParts, host.receiveAllocations, host.receiveReleases, len(host.receiveBuffers))
+	}
+	returnedCredit, err := base64.StdEncoding.DecodeString(result.ReceivedCredits[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(returnedCredit) != 20 || returnedCredit[2] != 5 || returnedCredit[3] != 0 ||
+		binary.BigEndian.Uint32(returnedCredit[4:8]) != 7 || binary.BigEndian.Uint32(returnedCredit[8:12]) != 8 ||
+		binary.BigEndian.Uint32(returnedCredit[12:16]) != 2 || binary.BigEndian.Uint32(returnedCredit[16:20]) != 1 {
+		t.Fatalf("Go CREDIT returned incorrect bytes or slot count")
+	}
+	if len(host.writeCredits) != 1 || !bytes.Equal(host.writeCredits[0], returnedCredit) || len(host.buffers) != 0 {
+		t.Fatalf("Go credit/release output mismatch: credits=%d liveSendBuffers=%d", len(host.writeCredits), len(host.buffers))
 	}
 }
 
@@ -228,6 +276,18 @@ func checkDataFrame(frame []byte, channel uint32, parts []string) error {
 }
 
 func equalStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalUint32s(got, want []uint32) bool {
 	if len(got) != len(want) {
 		return false
 	}

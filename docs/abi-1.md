@@ -119,9 +119,10 @@ unstarted send cannot justify a CREDIT. Incorrect IDs, zero returned slots and o
 connection.
 
 This remains an internal reference-core gate. Its packed-buffer representation is narrower than a general
-scatter/gather API, and its outbound queue holds at most two messages per connection. It has no public
-cancellation API, real transport adapter, network interoperability or fairness proof. The Go-to-native replay
-checks the schema boundary and bounded host model, not a production network connection.
+scatter/gather API, and its outbound queue holds at most two messages per connection. The repository includes
+narrow Go and Node test adapters and a bounded loopback over a real TCP connection. Those adapters exercise both
+DATA directions, but they are not production transport packages and do not establish network interoperability
+or fairness. The core has no public cancellation API.
 The reference gate permits one waiting submission while it holds a deferred CREDIT pair for an in-flight final
 frame. The pair must fit fully written outstanding credit plus the active final frame. The waiting send must fit
 currently available credit. Queued, unstarted bytes never justify a returned pair.

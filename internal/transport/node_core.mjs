@@ -14,7 +14,7 @@ process.on('uncaughtException', (error) => {
 const A = {
   config: 1, events: 2, input: 3, actions: 4, output: 5,
   attach: 1, metadata: 2, writeComplete: 3, payloadComplete: 4,
-  transportClosed: 5, deliveryReleased: 6,
+  transportClosed: 5, deliveryReleased: 6, sendWriteStarted: 10, submitSend: 9,
   readHeader: 1, readHello: 2, abort: 3, readDeclaration: 4,
   remoteReady: 5, writeFrame: 6, peerReady: 7, readDataMetadata: 8,
   readPayload: 9, deliver: 10, releaseBuffer: 11, peerClosed: 12,
@@ -27,6 +27,7 @@ const P = {
   connSlot: 0, connGen: 1, receiveBufferSlot: 2, receiveBufferGen: 1,
   firstBufferSlot: 0xffffffff, maxBufferSlots: 64,
   hello: 2, credit: 5, data: 4, first: 1, last: 2,
+  sendBufferSlot: 63, sendBufferGeneration: 1, sendOperation: 901,
 };
 
 class CoreHost {
@@ -39,7 +40,9 @@ class CoreHost {
     this.buffers = new Map();
     this.frame = null;
     this.dataFrames = [];
+    this.sentDataFrames = [];
     this.credits = [];
+    this.receivedCredits = [];
     this.deliveries = [];
     this.releases = 0;
     this.ready = false;
@@ -48,6 +51,13 @@ class CoreHost {
     this.generations = new Uint32Array(64);
     this.allocations = [];
     this.releaseHandles = [];
+    this.sendReleaseHandles = [];
+    this.sendAccepted = false;
+    this.sendLocalDone = [];
+    this.sendLifecycle = [];
+    this.writeLifecycle = [];
+    this.deferReadActions = 0;
+    this.deferredReadActions = [];
     this.pendingEvents = [];
   }
 
@@ -120,10 +130,10 @@ class CoreHost {
       trace(`step action kind=${record.readUInt32LE(P.rKind)} op=${record.readUInt32LE(P.rOp)} metadata=${length}`);
     }
     for (const action of actions) {
-      if (action.kind === A.writeFrame) await this.writeFrame(action);
+      if (action.kind === A.writeFrame || action.kind === A.writeData) await this.writeFrame(action);
     }
     for (const action of actions) {
-      if (action.kind !== A.writeFrame) await this.action(action);
+      if (action.kind !== A.writeFrame && action.kind !== A.writeData) await this.action(action);
     }
     while (this.pendingEvents.length) {
       const event = this.pendingEvents.shift();
@@ -132,7 +142,26 @@ class CoreHost {
   }
 
   async writeFrame(action) {
-    const frame = action.meta;
+    let frame = action.meta;
+    const isData = action.kind === A.writeData;
+    if (isData) {
+      if (frame.length < 296) throw new Error('short core DATA write');
+      const slot = frame.readUInt32LE(272);
+      const generation = frame.readUInt32LE(276);
+      const offset = frame.readUInt32LE(280);
+      const payloadBytes = frame.readUInt32LE(284);
+      const operation = frame.readUInt32LE(292);
+      const buffer = this.buffers.get(`${slot}/${generation}`);
+      const prefixBytes = 12 + frame.readUInt32BE(8) - payloadBytes;
+      if (operation !== P.sendOperation || !buffer || prefixBytes < 12 || prefixBytes > 272 ||
+          offset + payloadBytes > buffer.length) throw new Error('invalid core DATA buffer reference');
+      this.writeLifecycle.push('send_started');
+      this.deferReadActions += 1;
+      try { await this.step([{ kind: A.sendWriteStarted, op: operation }]); }
+      catch (error) { this.deferReadActions -= 1; throw error; }
+      frame = Buffer.concat([frame.subarray(0, prefixBytes), buffer.subarray(offset, offset + payloadBytes)]);
+      this.sentDataFrames.push(Buffer.from(frame));
+    }
     if (frame.length < 12) throw new Error('short core frame write');
     if (frame[2] === P.credit) this.credits.push(Buffer.from(frame));
     let chunkIndex = 0;
@@ -140,13 +169,33 @@ class CoreHost {
       const limit = [1, 3, 5][chunkIndex % 3];
       chunkIndex += 1;
       const end = Math.min(offset + limit, frame.length);
-      await writeChunk(this.socket, frame.subarray(offset, end));
+      try { await writeChunk(this.socket, frame.subarray(offset, end)); }
+      catch (error) {
+        if (isData) this.deferReadActions -= 1;
+        throw error;
+      }
       offset = end;
+    }
+    if (isData) {
+      this.writeLifecycle.push('wire_written');
+      this.deferReadActions -= 1;
+      while (this.deferredReadActions.length) {
+        this.writeLifecycle.push('read_serviced');
+        await this.action(this.deferredReadActions.shift());
+      }
+      this.writeLifecycle.push('write_complete_submitted');
+      await this.step([{ kind: A.writeComplete, op: action.op, meta: u32(frame.length) }]);
+      return;
     }
     await this.step([{ kind: A.writeComplete, op: action.op, meta: u32(frame.length) }]);
   }
 
   async action(action) {
+    if (this.deferReadActions > 0 && [A.readHeader, A.readHello, A.readDeclaration, A.readDataMetadata].includes(action.kind)) {
+      this.deferredReadActions.push(action);
+      this.writeLifecycle.push('read_deferred');
+      return;
+    }
     if ([A.readHeader, A.readHello, A.readDeclaration, A.readDataMetadata].includes(action.kind)) {
       const wanted = action.meta.readUInt32LE(0);
       let bytes;
@@ -166,6 +215,10 @@ class CoreHost {
       } else {
         if (!this.frame) throw new Error('frame body arrived without a header');
         this.frame = Buffer.concat([this.frame, bytes]);
+      }
+      if (action.kind === A.readDataMetadata && this.frame.length >= 12 && this.frame[2] === P.credit) {
+        this.receivedCredits.push(Buffer.from(this.frame));
+        this.writeLifecycle.push('credit_received');
       }
       await this.step([{ kind: A.metadata, op: action.op, meta: bytes }]);
       return;
@@ -195,7 +248,21 @@ class CoreHost {
       await this.step([{ kind: A.payloadComplete, op: action.op, meta }]);
       return;
     }
-    if (action.kind === A.peerReady) { this.ready = true; return; }
+    if (action.kind === A.peerReady) {
+      this.ready = true;
+      const payload = Buffer.from('up');
+      this.buffers.set(`${P.sendBufferSlot}/${P.sendBufferGeneration}`, payload);
+      const meta = Buffer.alloc(28);
+      meta.writeUInt32LE(P.sendBufferSlot, 0);
+      meta.writeUInt32LE(P.sendBufferGeneration, 4);
+      meta.writeUInt32LE(0, 8);
+      meta.writeUInt32LE(payload.length, 12);
+      meta.writeUInt32LE(2, 16);
+      meta.writeUInt32LE(2, 20);
+      meta.writeUInt32LE(0, 24);
+      this.pendingEvents.push({ kind: A.submitSend, op: P.sendOperation, channel: 3, meta });
+      return;
+    }
     if (action.kind === A.deliver) {
       if (action.meta.length < 16) throw new Error('short delivery metadata');
       const payloadBytes = action.meta.readUInt32LE(8);
@@ -223,11 +290,29 @@ class CoreHost {
       const key = `${action.meta.readUInt32LE(0)}/${action.meta.readUInt32LE(4)}`;
       if (!this.buffers.delete(key)) throw new Error('duplicate or unknown release_buffer');
       const [slot, generation] = key.split('/').map(Number);
-      this.releaseHandles.push({ slot, generation });
+      if (slot === P.sendBufferSlot && generation === P.sendBufferGeneration) {
+        this.sendReleaseHandles.push({ slot, generation });
+        this.sendLifecycle.push('release');
+      } else {
+        this.releaseHandles.push({ slot, generation });
+      }
       this.releases += 1;
       return;
     }
-    if ([A.remoteReady, A.negotiationDeadline, A.assemblyDeadline, A.sendResult, A.sendLocalDone].includes(action.kind)) return;
+    if (action.kind === A.sendLocalDone) {
+      if (action.op !== P.sendOperation) throw new Error('Node local completion names an unexpected send');
+      this.sendLocalDone.push(action.op);
+      this.sendLifecycle.push('local_done');
+      return;
+    }
+    if (action.kind === A.sendResult) {
+      if (action.op !== P.sendOperation || action.meta.length < 4 || action.meta.readUInt32LE(0) !== 1) {
+        throw new Error('Node outbound DATA was not accepted');
+      }
+      this.sendAccepted = true;
+      return;
+    }
+    if ([A.remoteReady, A.negotiationDeadline, A.assemblyDeadline].includes(action.kind)) return;
     if ([A.abort, A.attachRefused].includes(action.kind)) throw new Error(`core aborted with action ${action.kind}`);
     if (action.kind === A.peerClosed) { this.closed = true; return; }
     throw new Error(`unsupported core action ${action.kind}`);
@@ -313,4 +398,4 @@ socket.setNoDelay(true);
 const host = new CoreHost(exports, socket);
 host.init();
 await host.run();
-process.stdout.write(`${JSON.stringify({ deliveries: host.deliveries, credits: host.credits.map((frame) => frame.toString('base64')), releases: host.releases, allocations: host.allocations, releaseHandles: host.releaseHandles, dataFrames: host.dataFrames.map((frame) => frame.toString('base64')), liveBuffers: host.buffers.size })}\n`);
+process.stdout.write(`${JSON.stringify({ deliveries: host.deliveries, credits: host.credits.map((frame) => frame.toString('base64')), receivedCredits: host.receivedCredits.map((frame) => frame.toString('base64')), releases: host.releases, allocations: host.allocations, releaseHandles: host.releaseHandles, dataFrames: host.dataFrames.map((frame) => frame.toString('base64')), sentDataFrames: host.sentDataFrames.map((frame) => frame.toString('base64')), sendAccepted: host.sendAccepted, sendLocalDone: host.sendLocalDone, sendReleaseHandles: host.sendReleaseHandles, sendLifecycle: host.sendLifecycle, writeLifecycle: host.writeLifecycle, liveBuffers: host.buffers.size })}\n`);

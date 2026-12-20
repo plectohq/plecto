@@ -19,28 +19,37 @@ const (
 )
 
 type coreHost struct {
-	core           *coregen.Module
-	conn           net.Conn
-	now            uint64
-	started        time.Time
-	buffers        map[uint64][]byte
-	rxFrame        []byte
-	ready          bool
-	deliveries     int
-	credits        int
-	localDone      int
-	releases       int
-	frames         [][]byte
-	results        map[uint32]uint32
-	closeRequested bool
-	pendingReads   []abiAction
-	pendingWrites  []abiAction
-	pendingEvents  []abiEvent
-	pendingSends   []sendIntent
-	trace          []string
-	writeCalls     uint32
-	writtenBytes   uint64
-	stepDepth      int
+	core               *coregen.Module
+	conn               net.Conn
+	now                uint64
+	started            time.Time
+	buffers            map[uint64][]byte
+	receiveBuffers     map[uint64][]byte
+	receiveGen         [64]uint32
+	receiveHandle      uint64
+	receiveActive      bool
+	receiveAllocations []uint64
+	receiveParts       [][]string
+	receiveChannels    []uint32
+	receiveReleases    []uint64
+	writeCredits       [][]byte
+	rxFrame            []byte
+	ready              bool
+	deliveries         int
+	credits            int
+	localDone          int
+	releases           int
+	frames             [][]byte
+	results            map[uint32]uint32
+	closeRequested     bool
+	pendingReads       []abiAction
+	pendingWrites      []abiAction
+	pendingEvents      []abiEvent
+	pendingSends       []sendIntent
+	trace              []string
+	writeCalls         uint32
+	writtenBytes       uint64
+	stepDepth          int
 }
 
 type sendIntent struct {
@@ -85,7 +94,10 @@ func newCoreHost(conn net.Conn, localBytes uint32, localSlots uint32) (*coreHost
 	if status := core.Xinit(int32(len(config))); status != 0 {
 		return nil, fmt.Errorf("core init returned %d", status)
 	}
-	h := &coreHost{core: core, conn: conn, started: time.Now(), buffers: make(map[uint64][]byte), results: make(map[uint32]uint32)}
+	h := &coreHost{
+		core: core, conn: conn, started: time.Now(), buffers: make(map[uint64][]byte),
+		receiveBuffers: make(map[uint64][]byte), results: make(map[uint32]uint32),
+	}
 	return h, nil
 }
 
@@ -243,6 +255,9 @@ func isReadAction(kind uint32) bool {
 
 func (h *coreHost) writeAction(action abiAction) error {
 	frame := action.meta
+	if action.kind == abi.ActionWriteFrame && len(frame) >= 12 && frame[2] == 5 {
+		h.writeCredits = append(h.writeCredits, append([]byte(nil), frame...))
+	}
 	if action.kind == abi.ActionWriteDataFrame {
 		if len(action.meta) < abi.ActionWriteDataFrameSize {
 			return errors.New("short DATA frame action metadata")
@@ -346,14 +361,35 @@ func (h *coreHost) readAction(action abiAction) error {
 		gen := binary.LittleEndian.Uint32(action.meta[abi.ActionReadPayloadBufferGeneration:])
 		offset := binary.LittleEndian.Uint32(action.meta[abi.ActionReadPayloadBufferOffset:])
 		want := binary.LittleEndian.Uint32(action.meta[abi.ActionReadPayloadWantedBytes:])
-		buf := make([]byte, int(capacity))
+		if capacity > 16<<20 {
+			return errors.New("payload request exceeds bounded host buffer")
+		}
+		if slot == ^uint32(0) && gen == 0 {
+			if h.receiveActive || offset != 0 {
+				return errors.New("FIRST payload request overlaps a live receive buffer")
+			}
+			var ok bool
+			slot, gen, ok = h.allocateReceiveBuffer(capacity)
+			if !ok {
+				return errors.New("receive buffer slots exhausted")
+			}
+			h.receiveHandle = bufferKey(slot, gen)
+			h.receiveActive = true
+			h.receiveAllocations = append(h.receiveAllocations, h.receiveHandle)
+		} else if !h.receiveActive || h.receiveHandle != bufferKey(slot, gen) {
+			return errors.New("payload continuation changed its pinned receive handle")
+		}
+		buf, ok := h.receiveBuffers[bufferKey(slot, gen)]
+		if !ok || uint32(len(buf)) != capacity {
+			return errors.New("payload request names an unpinned receive buffer")
+		}
 		if uint64(offset)+uint64(want) > uint64(capacity) {
 			return errors.New("payload request exceeds buffer")
 		}
-		if err := h.readExact(buf[offset : offset+want]); err != nil {
+		if err := h.readExact(buf[int(offset):int(offset+want)]); err != nil {
 			return fmt.Errorf("payload read op=%d requested=%d: %w", action.op, want, err)
 		}
-		h.rxFrame = append(h.rxFrame, buf[offset:offset+want]...)
+		h.rxFrame = append(h.rxFrame, buf[int(offset):int(offset+want)]...)
 		meta := make([]byte, abi.EventPayloadCompleteSize)
 		binary.LittleEndian.PutUint32(meta[abi.EventPayloadCompleteBufferCapacityBytes:], capacity)
 		binary.LittleEndian.PutUint32(meta[abi.EventPayloadCompleteBufferSlot:], slot)
@@ -377,9 +413,32 @@ func (h *coreHost) readAction(action abiAction) error {
 		if len(action.meta) < abi.ActionDeliverSize {
 			return errors.New("short delivery metadata")
 		}
-		if binary.LittleEndian.Uint32(action.meta[abi.ActionDeliverPayloadBytes:]) != 2 {
-			return errors.New("unexpected DATA delivery size")
+		slot := binary.LittleEndian.Uint32(action.meta[abi.ActionDeliverBufferSlot:])
+		gen := binary.LittleEndian.Uint32(action.meta[abi.ActionDeliverBufferGeneration:])
+		payloadBytes := binary.LittleEndian.Uint32(action.meta[abi.ActionDeliverPayloadBytes:])
+		partCount := binary.LittleEndian.Uint32(action.meta[abi.ActionDeliverPartCount:])
+		if partCount == 0 || partCount > 64 || len(action.meta) < abi.ActionDeliverSize+int(partCount)*4 {
+			return errors.New("invalid DATA delivery part table")
 		}
+		buffer, ok := h.receiveBuffers[bufferKey(slot, gen)]
+		if !ok || uint32(len(buffer)) != payloadBytes {
+			return errors.New("DATA delivery names an unpinned receive buffer")
+		}
+		parts := make([]string, partCount)
+		cursor := uint32(0)
+		for i := range parts {
+			length := binary.LittleEndian.Uint32(action.meta[abi.ActionDeliverSize+i*4:])
+			if uint64(cursor)+uint64(length) > uint64(payloadBytes) {
+				return errors.New("DATA delivery part exceeds receive buffer")
+			}
+			parts[i] = string(buffer[int(cursor):int(cursor+length)])
+			cursor += length
+		}
+		if cursor != payloadBytes || slot == ^uint32(0) || gen == 0 || h.receiveHandle != bufferKey(slot, gen) {
+			return errors.New("DATA delivery does not match its pinned receive buffer")
+		}
+		h.receiveParts = append(h.receiveParts, parts)
+		h.receiveChannels = append(h.receiveChannels, action.channel)
 		h.pendingEvents = append(h.pendingEvents, abiEvent{kind: abi.EventDeliveryReleased, op: action.op})
 		return nil
 	case abi.ActionReleaseBuffer:
@@ -387,8 +446,20 @@ func (h *coreHost) readAction(action abiAction) error {
 			return errors.New("short release metadata")
 		}
 		h.releases++
-		delete(h.buffers, bufferKey(binary.LittleEndian.Uint32(action.meta[abi.ActionReleaseBufferBufferSlot:]),
-			binary.LittleEndian.Uint32(action.meta[abi.ActionReleaseBufferBufferGeneration:])))
+		key := bufferKey(binary.LittleEndian.Uint32(action.meta[abi.ActionReleaseBufferBufferSlot:]),
+			binary.LittleEndian.Uint32(action.meta[abi.ActionReleaseBufferBufferGeneration:]))
+		if _, ok := h.receiveBuffers[key]; ok {
+			delete(h.receiveBuffers, key)
+			h.receiveReleases = append(h.receiveReleases, key)
+			if h.receiveHandle == key {
+				h.receiveHandle = 0
+				h.receiveActive = false
+			}
+		} else if _, ok := h.buffers[key]; ok {
+			delete(h.buffers, key)
+		} else {
+			return errors.New("core released an unknown buffer handle")
+		}
 		return nil
 	case abi.ActionSendLocalDone:
 		h.localDone++
@@ -516,6 +587,35 @@ func (h *coreHost) markFrame() error {
 
 func bufferKey(slot, generation uint32) uint64 {
 	return uint64(slot)<<32 | uint64(generation)
+}
+
+func (h *coreHost) allocateReceiveBuffer(capacity uint32) (uint32, uint32, bool) {
+	for slot := range h.receiveGen {
+		busy := false
+		for key := range h.buffers {
+			if uint32(key>>32) == uint32(slot) {
+				busy = true
+				break
+			}
+		}
+		if busy {
+			continue
+		}
+		for key := range h.receiveBuffers {
+			if uint32(key>>32) == uint32(slot) {
+				busy = true
+				break
+			}
+		}
+		if busy || h.receiveGen[slot] == ^uint32(0) {
+			continue
+		}
+		h.receiveGen[slot]++
+		gen := h.receiveGen[slot]
+		h.receiveBuffers[bufferKey(uint32(slot), gen)] = make([]byte, int(capacity))
+		return uint32(slot), gen, true
+	}
+	return 0, 0, false
 }
 
 func (h *coreHost) addTrace(entry string) {

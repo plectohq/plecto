@@ -13,13 +13,17 @@ type Handle struct {
 
 type entry struct {
 	generation uint32
+	owner      bool
+	retained   map[uint64]struct{}
 	live       bool
 	bytes      []byte
 }
 
-// Ledger owns up to Capacity buffers. A single host state owner serializes calls.
+// Ledger owns up to Capacity buffers. Retained references share one byte slice.
+// A single host state owner serializes calls.
 type Ledger struct {
-	entries [Capacity]entry
+	entries    [Capacity]entry
+	operations map[uint64]Handle
 }
 
 // Adopt transfers ownership of data to the ledger on success.
@@ -30,6 +34,8 @@ func (l *Ledger) Adopt(data []byte) (Handle, bool) {
 			continue
 		}
 		item.generation++
+		item.owner = true
+		item.retained = nil
 		item.live = true
 		item.bytes = data
 		return Handle{Slot: uint32(i), Generation: item.generation}, true
@@ -37,7 +43,7 @@ func (l *Ledger) Adopt(data []byte) (Handle, bool) {
 	return Handle{}, false
 }
 
-// Bytes returns the live payload. The owner may write it until delivering it.
+// Bytes returns the live payload. Callers must keep it immutable while references are retained.
 func (l *Ledger) Bytes(handle Handle) ([]byte, bool) {
 	item := l.lookup(handle)
 	if item == nil {
@@ -46,15 +52,63 @@ func (l *Ledger) Bytes(handle Handle) ([]byte, bool) {
 	return item.bytes, true
 }
 
-// Release clears the owned reference. A stale or repeated release fails.
+// Retain keeps one recipient reference identified by its nonzero send operation.
+func (l *Ledger) Retain(handle Handle, operation uint64) bool {
+	item := l.lookup(handle)
+	if item == nil || operation == 0 {
+		return false
+	}
+	if _, exists := l.operations[operation]; exists {
+		return false
+	}
+	if item.retained == nil {
+		item.retained = make(map[uint64]struct{})
+	}
+	if l.operations == nil {
+		l.operations = make(map[uint64]Handle)
+	}
+	item.retained[operation] = struct{}{}
+	l.operations[operation] = handle
+	return true
+}
+
+// Release drops the caller-owned reference once.
 func (l *Ledger) Release(handle Handle) bool {
+	item := l.lookup(handle)
+	if item == nil || !item.owner {
+		return false
+	}
+	item.owner = false
+	l.collect(item)
+	return true
+}
+
+// ReleaseRetained drops one named recipient reference once.
+func (l *Ledger) ReleaseRetained(handle Handle, operation uint64) bool {
 	item := l.lookup(handle)
 	if item == nil {
 		return false
 	}
+	owned, exists := l.operations[operation]
+	if !exists || owned != handle {
+		return false
+	}
+	if _, exists := item.retained[operation]; !exists {
+		return false
+	}
+	delete(item.retained, operation)
+	delete(l.operations, operation)
+	l.collect(item)
+	return true
+}
+
+func (l *Ledger) collect(item *entry) {
+	if item.owner || len(item.retained) != 0 {
+		return
+	}
 	item.live = false
 	item.bytes = nil
-	return true
+	item.retained = nil
 }
 
 func (l *Ledger) lookup(handle Handle) *entry {

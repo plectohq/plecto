@@ -54,11 +54,12 @@ A transport-closed event confirms that the host has settled its stream operation
 buffers for canceled payload reads. A completed delivery remains readable after peer loss and can be
 released by its original operation. Release after closure returns the buffer without scheduling a read.
 
-The host reports a close reason after it settles the generation's stream operations. The core reports
-protocol failure after an abort, and truncation when EOF interrupts negotiation or a payload. If the host
-observes only part of a common header before EOF, it reports truncation explicitly. The connection slot
-can be attached again with a strictly greater generation once closure is confirmed and its delivery is
-released. The core discards I/O completions tagged with a retired generation.
+The host reports EOF, truncation, read error, write error or cancellation after it settles the generation's
+stream operations. The `transport_closed` event rejects protocol and timeout reasons because the core reports
+those results after it aborts a stream. If EOF interrupts negotiation or a payload, the core reports
+truncation. If the host observes only part of a common header before EOF, it reports truncation explicitly.
+The connection slot can be attached again with a strictly greater generation once closure is confirmed and
+its delivery is released. The core discards I/O completions tagged with a retired generation.
 
 Configuration includes a positive negotiation timeout in microseconds. ATTACH publishes an absolute deadline
 as a low and high word using the time supplied to `step`. The host's timer event names the slot and generation.
@@ -79,5 +80,35 @@ Unreturned bytes and slots stay within the local channel windows. A credit retur
 after the complete CREDIT frame write is reported. The host may keep the one requested 12-byte header read
 active during CREDIT output, but must hold that completion until every queued CREDIT frame finishes. It submits
 the final write completion before the held header, or discards the header after settled write failure or close.
-This ordering prevents a peer from using CREDIT before the core accounts for it. The core does not process
-inbound CREDIT or send DATA in this slice.
+This ordering prevents a peer from using CREDIT before the core accounts for it.
+
+The reference core also has a single-recipient outbound first gate. `submit_send` names one local channel,
+one generation-checked buffer handle and one bounded byte range. The core maps the local channel name to the
+peer's declared receive ID, checks the peer's message limit and byte/message credit, and returns `send_result`.
+Rejected submissions retain caller ownership. Acceptance transfers one host reference, reserves its complete
+byte count and one message slot, and reports admission only. The accepted response also supplies the first
+`write_data_frame` action. The serialized connection owner copies that action, submits `send_write_started`,
+then starts I/O before it processes any queued read completion. The action contains the 20-byte DATA header and
+single-part FIRST prefix, the pinned buffer range and a whole-frame cursor. The host writes the prefix suffix
+and payload suffix in order. A positive partial-write completion produces a fresh action and operation for the
+remaining suffix.
+
+After the complete frame is locally written, the core moves the reserved credit to wire-outstanding credit,
+emits `send_local_done` and releases the accepted buffer exactly once. That result reports local write settlement;
+it does not acknowledge remote receipt or delivery. If the transport fails, the host first settles all I/O and
+then reports closure. The core reports local failure and releases any accepted handle only after that event.
+Cancellation before submission emits no action and retains caller ownership. Acceptance cannot be canceled by
+retracting bytes; an explicit disconnect instead follows the settled-close path.
+
+The core accepts inbound CREDIT by the peer's receive ID and maps it back to the matching local channel name.
+It applies a returned byte-and-slot pair immediately when both values fit fully written outstanding DATA. A
+pair that depends on the current same-channel final LAST frame is held only while that write is active. The host
+may read at most the 12-byte header and its 8-byte CREDIT body while the frame is unresolved. It does not read a
+second frame until the deferred pair is settled after full local write completion. A partial or accepted-but-
+unstarted send cannot justify a CREDIT. Incorrect IDs, zero returned slots and over-returned credit abort the
+connection.
+
+This remains an internal reference-core gate. It supports one outbound message at a time, with one part and one
+FIRST|LAST frame. It has no outbound queue, multipart sender, public cancellation API, real transport adapter,
+network interoperability or fairness proof. The Go-to-native replay checks the schema boundary and bounded
+host model, not a production network connection.

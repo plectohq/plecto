@@ -124,6 +124,32 @@ func main() {
 		{name: "close discards pending CREDIT behind READY", manifest: []wire.Frame{control, ready},
 			deferCredit: true, closeDeferredCredit: true,
 			data: &dataScenario{lengths: []uint32{2}, payload: "hi", creditCase: "pending"}},
+		{name: "outbound single-part DATA resumes its partial prefix and releases after local write",
+			manifest: []wire.Frame{declaration(3, "control", 8, 2, 8), ready}, outbound: "partial"},
+		{name: "outbound DATA credit maps crossed channel IDs and restores prior outstanding window",
+			manifest: []wire.Frame{declaration(9, "control", 4, 2, 4), ready}, outbound: "credit-crossed", outboundChannel: 9},
+		{name: "prior CREDIT applies during a stalled final DATA write",
+			manifest: []wire.Frame{declaration(3, "control", 4, 2, 4), ready}, outbound: "prior-credit-stalled"},
+		{name: "byte-excess CREDIT defers its whole pair until final DATA completion",
+			manifest: []wire.Frame{declaration(3, "control", 5, 2, 5), ready}, outbound: "defer-byte"},
+		{name: "slot-excess CREDIT defers its whole pair until final DATA completion",
+			manifest: []wire.Frame{declaration(3, "control", 5, 2, 5), ready}, outbound: "defer-slot"},
+		{name: "deferred CREDIT holds further reads until write completion",
+			manifest: []wire.Frame{declaration(3, "control", 5, 2, 5), ready}, outbound: "defer-no-second"},
+		{name: "zero-byte outbound message consumes one slot and returns it",
+			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "zero"},
+		{name: "outbound admission rejects unavailable slot without taking buffer ownership",
+			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "reject-credit"},
+		{name: "CREDIT with an unmatched remote channel aborts",
+			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "wrong-id"},
+		{name: "CREDIT cannot return more than fully written DATA",
+			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "over-return"},
+		{name: "accepted outbound buffer releases only after settled close",
+			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "close-accepted"},
+		{name: "accepted but unstarted DATA cannot justify a peer CREDIT",
+			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "reject-unstarted-credit"},
+		{name: "settled close discards deferred CREDIT and releases an in-flight DATA buffer",
+			manifest: []wire.Frame{declaration(3, "control", 5, 2, 5), ready}, outbound: "close-deferred"},
 		{name: "all-empty DATA", manifest: []wire.Frame{control, ready},
 			data: &dataScenario{lengths: []uint32{0, 0}}},
 		{name: "peer loss with application-held delivery", manifest: []wire.Frame{control, ready},
@@ -198,6 +224,8 @@ type scenario struct {
 	expectAttachRefused bool
 	deferCredit         bool
 	closeDeferredCredit bool
+	outbound            string
+	outboundChannel     uint32
 }
 
 type dataScenario struct {
@@ -549,9 +577,544 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		if err := completeWrite(input, readyOp, uint32(len(localReady))); err != nil {
 			return err
 		}
-		return expectStatus(output, 0)
+		if err := expectStatus(output, 0); err != nil {
+			return err
+		}
+	}
+	if test.outbound != "" {
+		return exchangeOutbound(input, output, test.outbound, dataOp, test.outboundChannel)
 	}
 	return nil
+}
+
+func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOperation, remoteChannel uint32) error {
+	if remoteChannel == 0 {
+		remoteChannel = 3
+	}
+	var ledger buffer.Ledger
+
+	submit := func(data []byte, operation uint32) (buffer.Handle, bool, error) {
+		backing := append([]byte("xx"), data...)
+		backing = append(backing, "yy"...)
+		handle, ok := ledger.Adopt(backing)
+		if !ok {
+			return buffer.Handle{}, false, fmt.Errorf("test host could not allocate send buffer")
+		}
+		metadata := make([]byte, abi.EventSubmitSendSize)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferSlot:], handle.Slot)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferGeneration:], handle.Generation)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferOffset:], 2)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPayloadBytes:], uint32(len(data)))
+		record := eventRecord(abi.EventSubmitSend, operation, slot, generation, uint32(len(metadata)), scenario{})
+		binary.LittleEndian.PutUint32(record[abi.RecordLocalChannelID:], 7)
+		if err := writeBatch(input, 0, record[:], metadata); err != nil {
+			return buffer.Handle{}, false, err
+		}
+		var status [4]byte
+		if _, err := io.ReadFull(output, status[:]); err != nil {
+			return buffer.Handle{}, false, err
+		}
+		actionCount := int32(binary.LittleEndian.Uint32(status[:]))
+		action, result, err := readAction(output, abi.ActionSendResult)
+		if err != nil {
+			return buffer.Handle{}, false, err
+		}
+		if binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != operation {
+			return buffer.Handle{}, false, fmt.Errorf("send result operation does not match submission")
+		}
+		accepted := binary.LittleEndian.Uint32(result[abi.ActionSendResultResult:]) == 1
+		reason := binary.LittleEndian.Uint32(result[abi.ActionSendResultReason:])
+		if accepted && reason != 0 || !accepted && reason == 0 {
+			return buffer.Handle{}, false, fmt.Errorf("send admission result and reason disagree")
+		}
+		wantCount := int32(1)
+		if accepted {
+			wantCount = 2
+		}
+		if actionCount != wantCount {
+			return buffer.Handle{}, false, fmt.Errorf("send submission returned %d actions, want %d", actionCount, wantCount)
+		}
+		if !accepted {
+			if binary.LittleEndian.Uint32(result[abi.ActionSendResultResult:]) != 0 {
+				return buffer.Handle{}, false, fmt.Errorf("rejected send had an invalid result")
+			}
+			return handle, false, nil
+		}
+		return handle, true, nil
+	}
+
+	frameFor := func(data []byte) ([]byte, error) {
+		body := []byte{0, 1, 0, 0}
+		body = binary.BigEndian.AppendUint32(body, uint32(len(data)))
+		body = append(body, data...)
+		return (wire.Frame{Type: wire.Data, Flags: wire.First | wire.Last, Channel: remoteChannel, Body: body}).AppendTo(nil)
+	}
+
+	start := func(handle buffer.Handle, data []byte, operation uint32, expected []byte) (uint32, []byte, uint32, error) {
+		writeOperation, available, cursor, err := readDataWrite(output, handle, data, operation, expected)
+		if err != nil {
+			return 0, nil, 0, err
+		}
+		record := eventRecord(abi.EventSendWriteStarted, operation, slot, generation, 0, scenario{})
+		if err := writeBatch(input, 0, record[:], nil); err != nil {
+			return 0, nil, 0, err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return 0, nil, 0, err
+		}
+		return writeOperation, available, cursor, nil
+	}
+
+	finish := func(operation uint32, written uint32, finalExpected []byte, handle buffer.Handle,
+		data []byte, sendOperation uint32, expected []byte, expectedActions int32, oldHeader uint32) (uint32, error) {
+		if err := completeWrite(input, operation, written); err != nil {
+			return 0, err
+		}
+		if err := expectStatus(output, expectedActions); err != nil {
+			return 0, err
+		}
+		action, done, err := readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != sendOperation ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 1 {
+			return 0, fmt.Errorf("send local completion did not report successful local settlement: %v", err)
+		}
+		action, release, err := readAction(output, abi.ActionReleaseBuffer)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != sendOperation {
+			return 0, fmt.Errorf("send release action was not paired with its submission: %v", err)
+		}
+		released := buffer.Handle{
+			Slot:       binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]),
+			Generation: binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferGeneration:]),
+		}
+		if released != handle || !ledger.Release(released) {
+			return 0, fmt.Errorf("send released the wrong or already released buffer generation")
+		}
+		if !bytes.Equal(finalExpected, expected) {
+			return 0, fmt.Errorf("written wire frame %x, want %x", finalExpected, expected)
+		}
+		if expectedActions == 3 {
+			headerOperation, err := request(output, abi.ActionReadHeader, 12)
+			if err != nil {
+				return 0, err
+			}
+			return headerOperation, nil
+		}
+		return oldHeader, nil
+	}
+
+	finishWhole := func(data []byte, operation uint32, header uint32, partial bool) (uint32, error) {
+		handle, accepted, err := submit(data, operation)
+		if err != nil || !accepted {
+			return 0, fmt.Errorf("send %d was rejected: %v", operation, err)
+		}
+		expected, err := frameFor(data)
+		if err != nil {
+			return 0, err
+		}
+		writeOperation, available, cursor, err := start(handle, data, operation, expected)
+		if err != nil {
+			return 0, err
+		}
+		writtenFrame := make([]byte, 0, len(expected))
+		if partial {
+			for _, n := range []uint32{7, 5, uint32(len(expected) - 12)} {
+				if n > uint32(len(available)) {
+					return 0, fmt.Errorf("partial test write %d exceeds remaining action bytes", n)
+				}
+				writtenFrame = append(writtenFrame, available[:n]...)
+				if len(writtenFrame) == len(expected) {
+					header, err = finish(writeOperation, n, writtenFrame, handle, data, operation, expected, 2, header)
+					return header, err
+				}
+				writeOperation, available, cursor, err = writeDataSuffix(input, output, writeOperation, n, handle,
+					data, operation, expected)
+				if err != nil {
+					return 0, err
+				}
+				_ = cursor
+			}
+			return 0, fmt.Errorf("partial DATA write did not finish its frame")
+		}
+		writtenFrame = append(writtenFrame, available...)
+		return finish(writeOperation, uint32(len(available)), writtenFrame, handle, data, operation, expected, 2, header)
+	}
+
+	receiveCredit := func(header uint32, channel, creditBytes, slots uint32, deferred bool) (uint32, error) {
+		frame, err := (wire.Frame{Type: wire.Credit, Channel: channel,
+			Body: binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, creditBytes), slots)}).AppendTo(nil)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, header, frame[:12], scenario{}); err != nil {
+			return 0, err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return 0, err
+		}
+		bodyOp, err := request(output, abi.ActionReadDataMetadata, 8)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, bodyOp, frame[12:], scenario{}); err != nil {
+			return 0, err
+		}
+		if deferred {
+			var status [4]byte
+			if _, err := io.ReadFull(output, status[:]); err != nil {
+				return 0, err
+			}
+			count := int32(binary.LittleEndian.Uint32(status[:]))
+			if count != 0 {
+				var record [abi.RecordSize]byte
+				if count > 0 {
+					if _, err := io.ReadFull(output, record[:]); err != nil {
+						return 0, err
+					}
+					return 0, fmt.Errorf("deferred CREDIT returned %d actions; first kind=%d metadata_bytes=%d",
+						count, binary.LittleEndian.Uint32(record[abi.RecordKind:]),
+						binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:]))
+				}
+				return 0, fmt.Errorf("deferred CREDIT returned status %d", count)
+			}
+			return 0, nil
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return 0, err
+		}
+		return request(output, abi.ActionReadHeader, 12)
+	}
+
+	if mode == "close-accepted" {
+		h, accepted, err := submit([]byte("hi"), 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("accepted-send setup failed: %v", err)
+		}
+		firstFrame, _ := frameFor([]byte("hi"))
+		if _, _, _, err := readDataWrite(output, h, []byte("hi"), 901, firstFrame); err != nil {
+			return err
+		}
+		rejectedHandle, secondAccepted, err := submit([]byte("hi"), 902)
+		if err != nil || secondAccepted {
+			return fmt.Errorf("single-recipient gate accepted a second queued send: %v", err)
+		}
+		if _, ok := ledger.Bytes(rejectedHandle); !ok || !ledger.Release(rejectedHandle) {
+			return fmt.Errorf("busy rejection did not retain caller ownership")
+		}
+		if err := writeEvent(input, abi.EventTransportClosed, 0,
+			binary.LittleEndian.AppendUint32(nil, abi.CloseEof), scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 3); err != nil {
+			return err
+		}
+		action, done, err := readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 901 ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 2 {
+			return fmt.Errorf("settled close did not fail the accepted send: %v", err)
+		}
+		_, release, err := readAction(output, abi.ActionReleaseBuffer)
+		if err != nil {
+			return err
+		}
+		released := buffer.Handle{Slot: binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]),
+			Generation: binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferGeneration:])}
+		if released != h || !ledger.Release(released) {
+			return fmt.Errorf("closed send released the wrong host buffer")
+		}
+		return readPeerClosedFor(output, slot, generation, abi.CloseEof)
+	}
+
+	if mode == "wrong-id" {
+		frame, _ := (wire.Frame{Type: wire.Credit, Channel: 9,
+			Body: binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 0), 1)}).AppendTo(nil)
+		if err := writeEvent(input, abi.EventMetadataRead, headerOperation, frame[:12], scenario{}); err != nil {
+			return err
+		}
+		if err := readSignal(output, abi.ActionAbortStream); err != nil {
+			return err
+		}
+		return nil
+	}
+	if mode == "reject-unstarted-credit" {
+		h, accepted, err := submit([]byte("hi"), 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("unstarted-send setup failed: %v", err)
+		}
+		firstFrame, _ := frameFor([]byte("hi"))
+		if _, _, _, err := readDataWrite(output, h, []byte("hi"), 901, firstFrame); err != nil {
+			return err
+		}
+		frame, _ := (wire.Frame{Type: wire.Credit, Channel: remoteChannel,
+			Body: binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 2), 1)}).AppendTo(nil)
+		if err := writeEvent(input, abi.EventMetadataRead, headerOperation, frame[:12], scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		bodyOp, err := request(output, abi.ActionReadDataMetadata, 8)
+		if err != nil {
+			return err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, bodyOp, frame[12:], scenario{}); err != nil {
+			return err
+		}
+		if err := readSignal(output, abi.ActionAbortStream); err != nil {
+			return err
+		}
+		if err := writeEvent(input, abi.EventTransportClosed, 0,
+			binary.LittleEndian.AppendUint32(nil, abi.CloseCanceled), scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 3); err != nil {
+			return err
+		}
+		action, done, err := readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 901 ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 2 {
+			return fmt.Errorf("unstarted accepted send was not settled as failed: %v", err)
+		}
+		_, release, err := readAction(output, abi.ActionReleaseBuffer)
+		if err != nil || binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]) != h.Slot ||
+			binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferGeneration:]) != h.Generation ||
+			!ledger.Release(h) {
+			return fmt.Errorf("unstarted accepted send released the wrong buffer: %v", err)
+		}
+		return readPeerClosedFor(output, slot, generation, abi.CloseProtocol)
+	}
+
+	if mode == "partial" {
+		_, err := finishWhole([]byte("hello"), 901, headerOperation, true)
+		return err
+	}
+	if mode == "credit-crossed" {
+		header, err := finishWhole([]byte("hi"), 901, headerOperation, false)
+		if err != nil {
+			return err
+		}
+		header, err = receiveCredit(header, remoteChannel, 2, 1, false)
+		if err != nil {
+			return err
+		}
+		_, err = finishWhole([]byte("hi"), 902, header, false)
+		return err
+	}
+	if mode == "reject-credit" {
+		if _, err := finishWhole([]byte("1234"), 901, headerOperation, false); err != nil {
+			return err
+		}
+		h, accepted, err := submit(nil, 902)
+		if err != nil || accepted {
+			return fmt.Errorf("send without a free slot was accepted or retained caller ownership: %v", err)
+		}
+		if _, ok := ledger.Bytes(h); !ok || !ledger.Release(h) {
+			return fmt.Errorf("rejected send did not retain caller buffer ownership")
+		}
+		if err := closePeer(input, output); err != nil {
+			return err
+		}
+		return nil
+	}
+	if mode == "over-return" {
+		header, err := finishWhole([]byte("hi"), 901, headerOperation, false)
+		if err != nil {
+			return err
+		}
+		frame, _ := (wire.Frame{Type: wire.Credit, Channel: remoteChannel,
+			Body: binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 3), 1)}).AppendTo(nil)
+		if err := writeEvent(input, abi.EventMetadataRead, header, frame[:12], scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		bodyOp, err := request(output, abi.ActionReadDataMetadata, 8)
+		if err != nil {
+			return err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, bodyOp, frame[12:], scenario{}); err != nil {
+			return err
+		}
+		return readSignal(output, abi.ActionAbortStream)
+	}
+	if mode == "zero" {
+		header, err := finishWhole(nil, 901, headerOperation, false)
+		if err != nil {
+			return err
+		}
+		_, err = receiveCredit(header, remoteChannel, 0, 1, false)
+		return err
+	}
+	if mode == "prior-credit-stalled" {
+		header, err := finishWhole([]byte("hi"), 901, headerOperation, false)
+		if err != nil {
+			return err
+		}
+		h, accepted, err := submit([]byte("hi"), 902)
+		if err != nil || !accepted {
+			return fmt.Errorf("second send was not admitted: %v", err)
+		}
+		expected, _ := frameFor([]byte("hi"))
+		writeOperation, available, _, err := start(h, []byte("hi"), 902, expected)
+		if err != nil {
+			return err
+		}
+		header, err = receiveCredit(header, remoteChannel, 2, 1, false)
+		if err != nil {
+			return err
+		}
+		writtenFrame := append([]byte(nil), available...)
+		header, err = finish(writeOperation, uint32(len(available)), writtenFrame, h, []byte("hi"), 902, expected, 2, header)
+		if err != nil {
+			return err
+		}
+		_, err = finishWhole([]byte("hi"), 903, header, false)
+		return err
+	}
+	if mode == "defer-byte" || mode == "defer-slot" || mode == "defer-no-second" {
+		header, err := finishWhole([]byte("1234"), 901, headerOperation, false)
+		if err != nil {
+			return err
+		}
+		h, accepted, err := submit([]byte("x"), 902)
+		if err != nil || !accepted {
+			return fmt.Errorf("current message was not admitted: %v", err)
+		}
+		expected, _ := frameFor([]byte("x"))
+		writeOperation, available, _, err := start(h, []byte("x"), 902, expected)
+		if err != nil {
+			return err
+		}
+		creditBytes, creditSlots := uint32(5), uint32(1)
+		if mode == "defer-slot" {
+			creditBytes, creditSlots = 1, 2
+		}
+		if mode == "defer-no-second" {
+			creditBytes, creditSlots = 1, 2
+		}
+		header, err = receiveCredit(header, remoteChannel, creditBytes, creditSlots, true)
+		if err != nil {
+			return err
+		}
+		if mode == "defer-no-second" {
+			// No header-read action exists until this deferred pair is settled.
+		}
+		writtenFrame := append([]byte(nil), available...)
+		header, err = finish(writeOperation, uint32(len(available)), writtenFrame, h, []byte("x"), 902, expected, 3, 0)
+		if err != nil {
+			return err
+		}
+		header, err = finishWhole([]byte("x"), 903, header, false)
+		if err != nil || mode != "defer-no-second" {
+			return err
+		}
+		header, err = receiveCredit(header, remoteChannel, 4, 1, false)
+		if err != nil {
+			return err
+		}
+		_, err = finishWhole([]byte("1234"), 904, header, false)
+		return err
+	}
+	if mode == "close-deferred" {
+		_, err := finishWhole([]byte("1234"), 901, headerOperation, false)
+		if err != nil {
+			return err
+		}
+		h, accepted, err := submit([]byte("x"), 902)
+		if err != nil || !accepted {
+			return fmt.Errorf("close-deferred send setup failed: %v", err)
+		}
+		expected, _ := frameFor([]byte("x"))
+		writeOperation, available, _, err := start(h, []byte("x"), 902, expected)
+		if err != nil || writeOperation == 0 || len(available) == 0 {
+			return fmt.Errorf("close-deferred DATA writer did not start: %v", err)
+		}
+		if _, err := receiveCredit(headerOperation, remoteChannel, 1, 2, true); err != nil {
+			return err
+		}
+		if err := writeEvent(input, abi.EventTransportClosed, 0,
+			binary.LittleEndian.AppendUint32(nil, abi.CloseWriteError), scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 3); err != nil {
+			return err
+		}
+		action, done, err := readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 902 ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 2 {
+			return fmt.Errorf("deferred close did not settle the outbound send as failed: %v", err)
+		}
+		_, release, err := readAction(output, abi.ActionReleaseBuffer)
+		if err != nil || binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]) != h.Slot ||
+			binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferGeneration:]) != h.Generation ||
+			!ledger.Release(h) {
+			return fmt.Errorf("deferred close released the wrong buffer: %v", err)
+		}
+		return readPeerClosedFor(output, slot, generation, abi.CloseWriteError)
+	}
+	return fmt.Errorf("unknown outbound test mode %q", mode)
+}
+
+func writeDataSuffix(input io.Writer, output io.Reader, operation, written uint32, handle buffer.Handle,
+	payload []byte, sendOperation uint32, expected []byte) (uint32, []byte, uint32, error) {
+	if err := completeWrite(input, operation, written); err != nil {
+		return 0, nil, 0, err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return 0, nil, 0, err
+	}
+	return readDataWrite(output, handle, payload, sendOperation, expected)
+}
+
+func readDataWrite(output io.Reader, handle buffer.Handle, payload []byte, sendOperation uint32,
+	expected []byte) (uint32, []byte, uint32, error) {
+	record, metadata, err := readAction(output, abi.ActionWriteDataFrame)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	if len(metadata) != abi.ActionWriteDataFrameMaxPayloadBytes ||
+		binary.LittleEndian.Uint32(record[abi.RecordLocalChannelID:]) != 7 ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameBufferSlot:]) != handle.Slot ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameBufferGeneration:]) != handle.Generation ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameBufferOffset:]) != 2 ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFramePayloadBytes:]) != uint32(len(payload)) ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameSendOperationID:]) != sendOperation ||
+		!bytes.Equal(metadata[:20], expected[:20]) {
+		return 0, nil, 0, fmt.Errorf("outbound DATA action did not preserve the exact prefix or pinned range")
+	}
+	cursor := binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameFrameOffset:])
+	if cursor > uint32(len(expected)) || uint32(len(expected)) != uint32(20+len(payload)) {
+		return 0, nil, 0, fmt.Errorf("outbound DATA action cursor or frame size is invalid")
+	}
+	var available []byte
+	if cursor < 20 {
+		available = append(available, metadata[cursor:20]...)
+		available = append(available, payload...)
+	} else {
+		available = append(available, payload[cursor-20:]...)
+	}
+	if !bytes.Equal(available, expected[cursor:]) {
+		return 0, nil, 0, fmt.Errorf("DATA write suffix differs at frame offset %d", cursor)
+	}
+	return binary.LittleEndian.Uint32(record[abi.RecordOperationID:]), available, cursor, nil
+}
+
+func readAction(output io.Reader, kind uint32) ([abi.RecordSize]byte, []byte, error) {
+	var record [abi.RecordSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return record, nil, err
+	}
+	size := binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:])
+	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != kind || size > abi.ActionMetadataStride ||
+		binary.LittleEndian.Uint32(record[abi.RecordConnectionSlot:]) != slot ||
+		binary.LittleEndian.Uint32(record[abi.RecordGeneration:]) != generation {
+		return record, nil, fmt.Errorf("unexpected action kind or bounds: %x", record)
+	}
+	metadata := make([]byte, size)
+	if _, err := io.ReadFull(output, metadata); err != nil {
+		return record, nil, err
+	}
+	return record, metadata, nil
 }
 
 func exchangeBatchedChannels(input io.Writer, output io.Reader) error {
@@ -2132,6 +2695,10 @@ func closePeerFor(input io.Writer, output io.Reader, peerSlot, peerGeneration, r
 	if err := expectStatus(output, 1); err != nil {
 		return err
 	}
+	return readPeerClosedFor(output, peerSlot, peerGeneration, expected)
+}
+
+func readPeerClosedFor(output io.Reader, peerSlot, peerGeneration, expected uint32) error {
 	var record [abi.RecordSize]byte
 	if _, err := io.ReadFull(output, record[:]); err != nil {
 		return err

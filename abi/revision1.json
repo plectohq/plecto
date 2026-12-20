@@ -98,7 +98,7 @@
       "id": 5,
       "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
       "payload_fields": ["reason"],
-      "legal_state": "The host has settled all outstanding I/O on the named generation and reports a transport reason.",
+      "legal_state": "The host has settled all outstanding I/O on the named generation and reports one transport reason: EOF, truncated, read error, write error, or canceled. Protocol and timeout are core-reported close results, not transport_closed inputs.",
       "ownership": "The host reports closure only after settling reads and timer callbacks. It frees each incomplete buffer exactly once and leaves delivered buffers application-owned.",
       "error": "batch"
     },
@@ -128,6 +128,25 @@
       "legal_state": "The fixed deadline token, generation and local channel identify a live incomplete message whose absolute deadline has elapsed.",
       "ownership": "Expiry requests stream abort. The host settles outstanding I/O before releasing incomplete buffers; stale tokens are ignored.",
       "error": "An early expiry for the current token is a batch error."
+    },
+    {
+      "name": "submit_send",
+      "id": 9,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["buffer_slot", "buffer_generation", "buffer_offset", "payload_bytes"],
+      "max_payload_bytes": 16,
+      "legal_state": "The host has validated a live buffer generation and range against its capacity. The connection is ready and has no accepted outbound message. The local channel maps to a remote declaration and the complete single-part message fits its message, frame, byte-credit and slot-credit limits.",
+      "ownership": "Rejection retains caller ownership. Acceptance transfers one host reference for the exact buffer generation and range until send_local_done and release_buffer.",
+      "error": "Malformed ABI records are batch errors; protocol or credit violations abort the connection."
+    },
+    {
+      "name": "send_write_started",
+      "id": 10,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The accepted first write_data_frame action has been consumed and copied. The host's serialized connection owner is about to start that frame.",
+      "ownership": "After the zero-action acknowledgement, the owner starts stream I/O before processing any queued read completion. No bytes are written before the acknowledgement.",
+      "error": "An invalid or duplicate start is a batch error."
     }
   ],
   "actions": [
@@ -201,7 +220,7 @@
       "id": 8,
       "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
       "payload_fields": ["wanted_bytes"],
-      "legal_state": "A validated DATA header or FIRST prefix has more metadata.",
+      "legal_state": "A validated DATA header or FIRST prefix has more metadata, or a validated CREDIT header has its fixed eight-byte body.",
       "ownership": "The host copies the requested metadata into the input region only.",
       "error": "A transport failure aborts the stream."
     },
@@ -231,8 +250,8 @@
       "id": 11,
       "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
       "payload_fields": ["buffer_slot", "buffer_generation"],
-      "legal_state": "The delivery operation was consumed.",
-      "ownership": "The host must release the exact buffer generation.",
+      "legal_state": "The delivery operation was consumed, or send_local_done was emitted for an accepted outbound buffer.",
+      "ownership": "The host must release the exact buffer generation. For outbound sends it releases only after send_local_done and settled local I/O.",
       "error": "The host treats an invalid buffer handle as a binding error."
     },
     {
@@ -270,6 +289,48 @@
       "legal_state": "The host schedules the fixed absolute deadline for one incomplete message on a local channel.",
       "ownership": "The operation ID is the timer token. A zero deadline cancels that token. Fragments do not refresh the deadline; callbacks must match slot, generation, channel and token.",
       "error": "Timeout aborts the connection and settles I/O before incomplete buffers are freed."
+    },
+    {
+      "name": "send_result",
+      "id": 16,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["result", "reason"],
+      "max_payload_bytes": 8,
+      "result_values": {"rejected": 0, "accepted": 1},
+      "reason_values": {
+        "none": 0,
+        "not_ready": 1,
+        "busy": 2,
+        "unmatched_channel": 3,
+        "message_limit": 4,
+        "frame_limit": 5,
+        "credit": 6
+      },
+      "legal_state": "One result is emitted for each submit_send event.",
+      "ownership": "Accepted transfers the buffer reference; rejected leaves it with the caller. This action reports admission only, not remote delivery.",
+      "error": "No transport write is issued for a rejected submission."
+    },
+    {
+      "name": "write_data_frame",
+      "id": 17,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["prefix_0", "prefix_1", "prefix_2", "prefix_3", "prefix_4", "buffer_slot", "buffer_generation", "buffer_offset", "payload_bytes", "frame_offset", "send_operation_id"],
+      "max_payload_bytes": 44,
+      "payload_encoding": "The first 20 bytes are the big-endian wire header and single-part FIRST prefix/table. The final six little-endian u32 words describe the pinned buffer range, whole-frame cursor and accepted send operation. The host writes the remaining prefix suffix followed by the remaining payload suffix.",
+      "legal_state": "One accepted, started, single-part FIRST|LAST frame is being written in order.",
+      "ownership": "The host keeps the accepted buffer pinned until local settlement. Each write completion reports positive bytes for this operation; a partial completion receives a new operation and exact whole-frame cursor.",
+      "error": "Write failure aborts the generation; release waits for settled I/O."
+    },
+    {
+      "name": "send_local_done",
+      "id": 18,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["result"],
+      "max_payload_bytes": 4,
+      "result_values": {"written_locally": 1, "failed_after_settlement": 2},
+      "legal_state": "The accepted message has either completed its whole local frame write or its generation has settled after failure/close.",
+      "ownership": "This is local write settlement only; it does not confirm remote receipt or delivery. It is followed by exactly one release_buffer action for the accepted handle.",
+      "error": "An accepted handle is never released before transport settlement."
     }
   ],
   "actions_per_event": 3,

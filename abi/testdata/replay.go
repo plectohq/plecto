@@ -184,6 +184,8 @@ func main() {
 			fanout: "queued-close"},
 		{name: "closing both peers releases all shared send references",
 			fanout: "queued-close-both"},
+		{name: "fragmented fanout progresses peers independently",
+			fanout: "fragmented"},
 		{name: "malformed third fanout event rejects the whole batch before acceptance",
 			fanout: "malformed-third"},
 		{name: "all-empty DATA", manifest: []wire.Frame{control, ready},
@@ -2496,6 +2498,179 @@ func releaseFanoutSend(output io.Reader, ledger *buffer.Ledger, handle buffer.Ha
 	return nil
 }
 
+func exchangeFragmentedFanout(input io.Writer, output io.Reader, peers []outboundTestPeer,
+	localChannel uint32) error {
+	if len(peers) != 2 {
+		return fmt.Errorf("fragmented fanout needs two peers, got %d", len(peers))
+	}
+	data := make([]byte, 16_377)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	backing := append([]byte("xx"), data...)
+	backing = append(backing, "yy"...)
+	var ledger buffer.Ledger
+	handle, ok := ledger.Adopt(backing)
+	if !ok {
+		return fmt.Errorf("host could not allocate fragmented fanout buffer")
+	}
+	var tokens [2]uint64
+	metadataStride := abi.EventSubmitSendPartLength0 + 4
+	metadata := make([]byte, 2*metadataStride)
+	records := make([]byte, 0, 2*abi.RecordSize)
+	for peerIndex, peer := range peers {
+		token := uint64(9301 + peerIndex)
+		tokens[peerIndex] = token
+		if !ledger.Retain(handle, token) {
+			return fmt.Errorf("host could not retain fragmented peer %d buffer reference", peerIndex)
+		}
+		descriptor := metadata[peerIndex*metadataStride : (peerIndex+1)*metadataStride]
+		binary.LittleEndian.PutUint32(descriptor[abi.EventSubmitSendBufferSlot:], handle.Slot)
+		binary.LittleEndian.PutUint32(descriptor[abi.EventSubmitSendBufferGeneration:], handle.Generation)
+		binary.LittleEndian.PutUint32(descriptor[abi.EventSubmitSendBufferOffset:], 2)
+		binary.LittleEndian.PutUint32(descriptor[abi.EventSubmitSendPayloadBytes:], uint32(len(data)))
+		binary.LittleEndian.PutUint32(descriptor[abi.EventSubmitSendPartCount:], 1)
+		binary.LittleEndian.PutUint32(descriptor[abi.EventSubmitSendPartLength0:], uint32(len(data)))
+		record := eventRecord(abi.EventSubmitSend, 701, peer.slot, peer.generation,
+			uint32(metadataStride), scenario{})
+		binary.LittleEndian.PutUint32(record[abi.RecordLocalChannelID:], localChannel)
+		binary.LittleEndian.PutUint32(record[abi.RecordMetadataOffset:], uint32(peerIndex*metadataStride))
+		records = append(records, record[:]...)
+	}
+	if err := writeBatch(input, 0, records, metadata); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 4); err != nil {
+		return err
+	}
+	firstPayload := data[:16_376]
+	firstFrames := [2][]byte{}
+	firstWrites := [2]uint32{}
+	for peerIndex, peer := range peers {
+		resultRecord, result, err := readActionFor(output, abi.ActionSendResult, peer.slot, peer.generation)
+		if err != nil || binary.LittleEndian.Uint32(resultRecord[abi.RecordOperationID:]) != 701 ||
+			binary.LittleEndian.Uint32(result[abi.ActionSendResultResult:]) != 1 ||
+			binary.LittleEndian.Uint32(result[abi.ActionSendResultReason:]) != 0 {
+			return fmt.Errorf("fragmented peer %d send was not accepted: %v", peerIndex, err)
+		}
+		firstFrames[peerIndex], err = outboundFrame(peer.remoteID, wire.First,
+			[]uint32{uint32(len(data))}, firstPayload)
+		if err != nil {
+			return err
+		}
+		firstWrites[peerIndex], _, _, err = readDataWriteFor(output, handle, 2, firstPayload, 701,
+			firstFrames[peerIndex], peer.slot, peer.generation, localChannel)
+		if err != nil {
+			return fmt.Errorf("fragmented peer %d FIRST action mismatch: %w", peerIndex, err)
+		}
+	}
+	if !ledger.Release(handle) {
+		return fmt.Errorf("host could not drop caller reference after fragmented fanout admission")
+	}
+	startRecords := make([]byte, 0, 2*abi.RecordSize)
+	for _, peer := range peers {
+		record := eventRecord(abi.EventSendWriteStarted, 701, peer.slot, peer.generation, 0, scenario{})
+		startRecords = append(startRecords, record[:]...)
+	}
+	if err := writeBatch(input, 0, startRecords, nil); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return err
+	}
+	if err := completeWriteFor(input, firstWrites[0], 7, peers[0].slot, peers[0].generation); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	resumeA, suffixA, cursorA, err := readDataWriteFor(output, handle, 2, firstPayload, 701,
+		firstFrames[0], peers[0].slot, peers[0].generation, localChannel)
+	if err != nil || cursorA != 7 || !bytes.Equal(suffixA, firstFrames[0][7:]) {
+		return fmt.Errorf("fragmented peer A lost the FIRST suffix at cursor %d: %v", cursorA, err)
+	}
+
+	if err := completeWriteFor(input, firstWrites[1], uint32(len(firstFrames[1])),
+		peers[1].slot, peers[1].generation); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	lastFrameB, err := outboundFrame(peers[1].remoteID, wire.Last, nil, data[16_376:])
+	if err != nil {
+		return err
+	}
+	lastWriteB, lastBytesB, lastCursorB, err := readDataWriteFor(output, handle, 2+16_376, data[16_376:],
+		701, lastFrameB, peers[1].slot, peers[1].generation, localChannel)
+	if err != nil || lastCursorB != 0 || !bytes.Equal(lastBytesB, lastFrameB) {
+		return fmt.Errorf("fragmented peer B LAST action mismatch: %v", err)
+	}
+	if err := writeEventFor(input, abi.EventSendWriteStarted, 701,
+		peers[1].slot, peers[1].generation, nil, scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return err
+	}
+	if err := completeWriteFor(input, lastWriteB, uint32(len(lastFrameB)),
+		peers[1].slot, peers[1].generation); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	if err := releaseFanoutSend(output, &ledger, handle, tokens[1], 701, 1, peers[1]); err != nil {
+		return err
+	}
+	if _, ok := ledger.Bytes(handle); !ok {
+		return fmt.Errorf("peer B release freed the buffer while peer A still held a reference")
+	}
+
+	if err := completeWriteFor(input, resumeA, uint32(len(suffixA)), peers[0].slot, peers[0].generation); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 1); err != nil {
+		return err
+	}
+	lastFrameA, err := outboundFrame(peers[0].remoteID, wire.Last, nil, data[16_376:])
+	if err != nil {
+		return err
+	}
+	lastWriteA, lastBytesA, lastCursorA, err := readDataWriteFor(output, handle, 2+16_376, data[16_376:],
+		701, lastFrameA, peers[0].slot, peers[0].generation, localChannel)
+	if err != nil || lastCursorA != 0 || !bytes.Equal(lastBytesA, lastFrameA) {
+		return fmt.Errorf("fragmented peer A LAST action mismatch: %v", err)
+	}
+	if err := writeEventFor(input, abi.EventSendWriteStarted, 701,
+		peers[0].slot, peers[0].generation, nil, scenario{}); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 0); err != nil {
+		return err
+	}
+	if err := completeWriteFor(input, lastWriteA, uint32(len(lastFrameA)),
+		peers[0].slot, peers[0].generation); err != nil {
+		return err
+	}
+	if err := expectStatus(output, 2); err != nil {
+		return err
+	}
+	if err := releaseFanoutSend(output, &ledger, handle, tokens[0], 701, 1, peers[0]); err != nil {
+		return err
+	}
+	if _, ok := ledger.Bytes(handle); ok {
+		return fmt.Errorf("fragmented fanout buffer remained live after both recipients settled")
+	}
+	for _, peer := range peers {
+		if err := closePeerFor(input, output, peer.slot, peer.generation,
+			abi.CloseCanceled, abi.CloseCanceled); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func exchangeOutboundFanout(input io.Writer, output io.Reader, mode string) error {
 	const localChannel = 7
 	local := declaration(localChannel, "control", 512, 4, 512)
@@ -2522,13 +2697,15 @@ func exchangeOutboundFanout(input io.Writer, output io.Reader, mode string) erro
 	peerWindow, peerMessage := uint32(5), uint32(5)
 	if mode == "queued-progress" || mode == "queued-close" || mode == "queued-close-both" {
 		peerWindow, peerMessage = 4, 4
+	} else if mode == "fragmented" {
+		peerWindow, peerMessage = 16_377, 16_377
 	}
 	peers := []outboundTestPeer{
 		{slot: 0, generation: 41, remote: declaration(9, "control", peerWindow, 2, peerMessage), remoteID: 9},
 		{slot: 1, generation: 42, remote: declaration(3, "control", peerWindow, 2, peerMessage), remoteID: 3},
 		{slot: 2, generation: 43, remote: declaration(5, "control", 4, 2, 4), remoteID: 5},
 	}
-	if mode == "queued-progress" || mode == "queued-close" || mode == "queued-close-both" {
+	if mode == "queued-progress" || mode == "queued-close" || mode == "queued-close-both" || mode == "fragmented" {
 		peers = peers[:2]
 	}
 	hello, err := wire.HelloFrame().AppendTo(nil)
@@ -2571,6 +2748,9 @@ func exchangeOutboundFanout(input io.Writer, output io.Reader, mode string) erro
 	if mode == "queued-progress" || mode == "queued-close" || mode == "queued-close-both" {
 		return exchangeQueuedPeerProgress(input, output, peers, localChannel,
 			mode != "queued-progress", mode == "queued-close-both")
+	}
+	if mode == "fragmented" {
+		return exchangeFragmentedFanout(input, output, peers, localChannel)
 	}
 
 	data := []byte("hello")

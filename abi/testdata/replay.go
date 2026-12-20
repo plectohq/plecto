@@ -138,6 +138,8 @@ func main() {
 			manifest: []wire.Frame{declaration(3, "control", 5, 2, 5), ready}, outbound: "defer-no-second"},
 		{name: "zero-byte outbound message consumes one slot and returns it",
 			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "zero"},
+		{name: "outbound all-empty multipart preserves both empty parts",
+			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "empty-parts"},
 		{name: "outbound admission rejects unavailable slot without taking buffer ownership",
 			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "reject-credit"},
 		{name: "CREDIT with an unmatched remote channel aborts",
@@ -691,7 +693,8 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			return buffer.Handle{}, false, fmt.Errorf("send admission result and reason disagree")
 		}
 		if (mode == "queue-two" || mode == "fragmented-deferred-mixed") && operation == 903 && reason != 6 ||
-			mode == "queue-deferred" && operation == 904 && reason != 6 {
+			mode == "queue-deferred" && operation == 904 && reason != 6 ||
+			mode == "empty-parts" && operation == 902 && reason != 6 {
 			return buffer.Handle{}, false, fmt.Errorf("over-credit send reason %d, want exhausted credit", reason)
 		}
 		wantCount := int32(1)
@@ -1397,6 +1400,39 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		}
 		_, err = receiveCredit(header, remoteChannel, 0, 1, false)
 		return err
+	}
+	if mode == "empty-parts" {
+		handle, accepted, err := submitParts(nil, []uint32{0, 0}, 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("all-empty multipart admission failed: %v", err)
+		}
+		expected, err := outboundFrame(remoteChannel, wire.First|wire.Last, []uint32{0, 0}, nil)
+		if err != nil || len(expected) != 24 {
+			return fmt.Errorf("all-empty multipart expected frame length %d: %v", len(expected), err)
+		}
+		writeOperation, available, cursor, err := start(handle, 2, nil, 901, expected)
+		if err != nil || cursor != 0 || !bytes.Equal(available, expected) {
+			return fmt.Errorf("all-empty multipart write mismatch: %v", err)
+		}
+		rejectedHandle, accepted, err := submitParts(nil, []uint32{0, 0}, 902)
+		if err != nil || accepted {
+			return fmt.Errorf("all-empty multipart exceeded its one-slot credit: %v", err)
+		}
+		if _, ok := ledger.Bytes(rejectedHandle); !ok || !ledger.Release(rejectedHandle) {
+			return fmt.Errorf("rejected all-empty multipart did not retain caller buffer ownership")
+		}
+		frame, err := wire.ReadFrame(bytes.NewReader(available))
+		if err != nil || frame.Type != wire.Data || frame.Flags != wire.First|wire.Last ||
+			frame.Channel != remoteChannel || len(frame.Body) != 12 ||
+			binary.BigEndian.Uint16(frame.Body[:2]) != 2 || binary.BigEndian.Uint16(frame.Body[2:4]) != 0 ||
+			binary.BigEndian.Uint32(frame.Body[4:8]) != 0 || binary.BigEndian.Uint32(frame.Body[8:12]) != 0 {
+			return fmt.Errorf("all-empty multipart wire body mismatch: %v", err)
+		}
+		if _, err := finish(writeOperation, uint32(len(available)), available, handle, nil,
+			901, expected, 2, headerOperation); err != nil {
+			return err
+		}
+		return closePeer(input, output)
 	}
 	if mode == "prior-credit-stalled" {
 		header, err := finishWhole([]byte("hi"), 901, headerOperation, false)

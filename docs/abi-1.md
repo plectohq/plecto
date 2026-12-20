@@ -82,21 +82,26 @@ active during CREDIT output, but must hold that completion until every queued CR
 the final write completion before the held header, or discards the header after settled write failure or close.
 This ordering prevents a peer from using CREDIT before the core accounts for it.
 
-The reference core also has a single-recipient outbound first gate. `submit_send` names one local channel,
-one generation-checked buffer handle and one bounded byte range. The core maps the local channel name to the
-peer's declared receive ID, checks the peer's message limit and byte/message credit, and returns `send_result`.
-Rejected submissions retain caller ownership. Acceptance transfers one host reference, reserves its complete
-byte count and one message slot, and reports admission only. The accepted response also supplies the first
-`write_data_frame` action. The serialized connection owner copies that action, submits `send_write_started`,
-then starts I/O before it processes any queued read completion. The action contains the 20-byte DATA header and
-single-part FIRST prefix, the pinned buffer range and a whole-frame cursor. The host writes the prefix suffix
-and payload suffix in order. A positive partial-write completion produces a fresh action and operation for the
-remaining suffix.
+The reference core has a single-recipient outbound send gate. `submit_send` names one local channel, one
+generation-checked packed buffer and an ordered list of one to 64 part lengths. The host validates the buffer
+range against its capacity. The core checks that the lengths sum to the payload size, maps the local channel name
+to the peer's declared receive ID, and checks the peer's message limit and byte/message credit. Rejected
+submissions retain caller ownership. Acceptance transfers one host reference and reserves the full payload byte
+count and one message slot before emitting FIRST. The accepted response supplies the first `write_data_frame`
+action. The serialized connection owner copies each frame action, submits `send_write_started`, then starts that
+frame's I/O before processing any queued read completion.
 
-After the complete frame is locally written, the core moves the reserved credit to wire-outstanding credit,
-emits `send_local_done` and releases the accepted buffer exactly once. That result reports local write settlement;
-it does not acknowledge remote receipt or delivery. If the transport fails, the host first settles all I/O and
-then reports closure. The core reports local failure and releases any accepted handle only after that event.
+The action carries a 272-byte prefix area, padded after the actual DATA header and FIRST part table, followed by
+the generation-checked buffer slice for that frame and its whole-frame cursor. FIRST carries every part length.
+Continuations carry payload only. The core sets LAST only on the frame that completes the message. The host
+writes the remaining prefix and buffer suffix in order. A positive partial-write completion produces a fresh
+action and operation for the same frame suffix. A completed nonfinal frame produces the next continuation action.
+The host keeps the packed message buffer pinned through every frame.
+
+After LAST is locally written, the core moves the reserved credit to wire-outstanding credit, emits
+`send_local_done` and releases the accepted buffer exactly once. That result reports local write settlement; it
+does not acknowledge remote receipt or delivery. If the transport fails, the host first settles all I/O and then
+reports closure. The core reports local failure and releases any accepted handle only after that event.
 Cancellation before submission emits no action and retains caller ownership. Acceptance cannot be canceled by
 retracting bytes; an explicit disconnect instead follows the settled-close path.
 
@@ -108,7 +113,7 @@ second frame until the deferred pair is settled after full local write completio
 unstarted send cannot justify a CREDIT. Incorrect IDs, zero returned slots and over-returned credit abort the
 connection.
 
-This remains an internal reference-core gate. It supports one outbound message at a time, with one part and one
-FIRST|LAST frame. It has no outbound queue, multipart sender, public cancellation API, real transport adapter,
-network interoperability or fairness proof. The Go-to-native replay checks the schema boundary and bounded
-host model, not a production network connection.
+This remains an internal reference-core gate. Its packed-buffer representation is narrower than a general
+scatter/gather API, and it supports one outbound message at a time. It has no outbound queue, public cancellation
+API, real transport adapter, network interoperability or fairness proof. The Go-to-native replay checks the
+schema boundary and bounded host model, not a production network connection.

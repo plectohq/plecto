@@ -22,19 +22,19 @@
       "name": "input_metadata",
       "id": 3,
       "offset": 10040,
-      "capacity": 256
+      "capacity": 288
     },
     {
       "name": "actions",
       "id": 4,
-      "offset": 10296,
+      "offset": 10328,
       "capacity": 1536
     },
     {
       "name": "output_metadata",
       "id": 5,
-      "offset": 11832,
-      "capacity": 13056
+      "offset": 11864,
+      "capacity": 14592
     }
   ],
   "config_fields": ["connection_slots", "declaration_count", "negotiation_timeout_micros", "receive_payload_low", "receive_payload_high", "receive_slots_low", "receive_slots_high", "receive_metadata_low", "receive_metadata_high", "assembly_timeout_micros_low", "assembly_timeout_micros_high"],
@@ -133,9 +133,24 @@
       "name": "submit_send",
       "id": 9,
       "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
-      "payload_fields": ["buffer_slot", "buffer_generation", "buffer_offset", "payload_bytes"],
-      "max_payload_bytes": 16,
-      "legal_state": "The host has validated a live buffer generation and range against its capacity. The connection is ready and has no accepted outbound message. The local channel maps to a remote declaration and the complete single-part message fits its message, frame, byte-credit and slot-credit limits.",
+            "payload_fields": [
+        "buffer_slot", "buffer_generation", "buffer_offset", "payload_bytes", "part_count",
+        "part_length_0", "part_length_1", "part_length_2", "part_length_3", "part_length_4",
+        "part_length_5", "part_length_6", "part_length_7", "part_length_8", "part_length_9",
+        "part_length_10", "part_length_11", "part_length_12", "part_length_13", "part_length_14",
+        "part_length_15", "part_length_16", "part_length_17", "part_length_18", "part_length_19",
+        "part_length_20", "part_length_21", "part_length_22", "part_length_23", "part_length_24",
+        "part_length_25", "part_length_26", "part_length_27", "part_length_28", "part_length_29",
+        "part_length_30", "part_length_31", "part_length_32", "part_length_33", "part_length_34",
+        "part_length_35", "part_length_36", "part_length_37", "part_length_38", "part_length_39",
+        "part_length_40", "part_length_41", "part_length_42", "part_length_43", "part_length_44",
+        "part_length_45", "part_length_46", "part_length_47", "part_length_48", "part_length_49",
+        "part_length_50", "part_length_51", "part_length_52", "part_length_53", "part_length_54",
+        "part_length_55", "part_length_56", "part_length_57", "part_length_58", "part_length_59",
+        "part_length_60", "part_length_61", "part_length_62", "part_length_63"
+      ],
+      "max_payload_bytes": 276,
+      "legal_state": "The host has validated a live packed buffer generation and range against its capacity. The part count is 1–64, the checked part-length sum equals payload_bytes, and all message, frame, byte-credit and slot-credit limits fit before reservation. The connection is ready, has no accepted outbound message, and the local channel maps to a remote declaration.",
       "ownership": "Rejection retains caller ownership. Acceptance transfers one host reference for the exact buffer generation and range until send_local_done and release_buffer.",
       "error": "Malformed ABI records are batch errors; protocol or credit violations abort the connection."
     },
@@ -144,8 +159,8 @@
       "id": 10,
       "record_fields": ["kind", "operation_id", "connection_slot", "generation"],
       "payload_fields": [],
-      "legal_state": "The accepted first write_data_frame action has been consumed and copied. The host's serialized connection owner is about to start that frame.",
-      "ownership": "After the zero-action acknowledgement, the owner starts stream I/O before processing any queued read completion. No bytes are written before the acknowledgement.",
+      "legal_state": "The current write_data_frame action has been consumed and copied. The host's serialized connection owner is about to start that frame.",
+      "ownership": "For each emitted DATA frame, the owner starts stream I/O after this zero-action acknowledgement and before processing queued read completions. No frame bytes are written before its acknowledgement.",
       "error": "An invalid or duplicate start is a batch error."
     }
   ],
@@ -314,10 +329,26 @@
       "name": "write_data_frame",
       "id": 17,
       "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
-      "payload_fields": ["prefix_0", "prefix_1", "prefix_2", "prefix_3", "prefix_4", "buffer_slot", "buffer_generation", "buffer_offset", "payload_bytes", "frame_offset", "send_operation_id"],
-      "max_payload_bytes": 44,
-      "payload_encoding": "The first 20 bytes are the big-endian wire header and single-part FIRST prefix/table. The final six little-endian u32 words describe the pinned buffer range, whole-frame cursor and accepted send operation. The host writes the remaining prefix suffix followed by the remaining payload suffix.",
-      "legal_state": "One accepted, started, single-part FIRST|LAST frame is being written in order.",
+            "payload_fields": [
+        "wire_prefix_word_0", "wire_prefix_word_1", "wire_prefix_word_2", "wire_prefix_word_3", "wire_prefix_word_4",
+        "wire_prefix_word_5", "wire_prefix_word_6", "wire_prefix_word_7", "wire_prefix_word_8", "wire_prefix_word_9",
+        "wire_prefix_word_10", "wire_prefix_word_11", "wire_prefix_word_12", "wire_prefix_word_13", "wire_prefix_word_14",
+        "wire_prefix_word_15", "wire_prefix_word_16", "wire_prefix_word_17", "wire_prefix_word_18", "wire_prefix_word_19",
+        "wire_prefix_word_20", "wire_prefix_word_21", "wire_prefix_word_22", "wire_prefix_word_23", "wire_prefix_word_24",
+        "wire_prefix_word_25", "wire_prefix_word_26", "wire_prefix_word_27", "wire_prefix_word_28", "wire_prefix_word_29",
+        "wire_prefix_word_30", "wire_prefix_word_31", "wire_prefix_word_32", "wire_prefix_word_33", "wire_prefix_word_34",
+        "wire_prefix_word_35", "wire_prefix_word_36", "wire_prefix_word_37", "wire_prefix_word_38", "wire_prefix_word_39",
+        "wire_prefix_word_40", "wire_prefix_word_41", "wire_prefix_word_42", "wire_prefix_word_43", "wire_prefix_word_44",
+        "wire_prefix_word_45", "wire_prefix_word_46", "wire_prefix_word_47", "wire_prefix_word_48", "wire_prefix_word_49",
+        "wire_prefix_word_50", "wire_prefix_word_51", "wire_prefix_word_52", "wire_prefix_word_53", "wire_prefix_word_54",
+        "wire_prefix_word_55", "wire_prefix_word_56", "wire_prefix_word_57", "wire_prefix_word_58", "wire_prefix_word_59",
+        "wire_prefix_word_60", "wire_prefix_word_61", "wire_prefix_word_62", "wire_prefix_word_63", "wire_prefix_word_64",
+        "wire_prefix_word_65", "wire_prefix_word_66", "wire_prefix_word_67", "buffer_slot", "buffer_generation",
+        "buffer_offset", "payload_bytes", "frame_offset", "send_operation_id"
+      ],
+      "max_payload_bytes": 296,
+      "payload_encoding": "The first 272 bytes hold the big-endian DATA frame prefix, zero-padded after its actual header and FIRST part table. The final six little-endian u32 words describe this frame's exact pinned buffer slice, its whole-frame cursor and accepted send operation. The host derives the prefix length from the wire header and FIRST table, then writes its remaining suffix and this frame's payload slice.",
+      "legal_state": "One accepted, started DATA frame is being written in order. FIRST carries the complete part length table; continuations carry only payload bytes; LAST completes the message.",
       "ownership": "The host keeps the accepted buffer pinned until local settlement. Each write completion reports positive bytes for this operation; a partial completion receives a new operation and exact whole-frame cursor.",
       "error": "Write failure aborts the generation; release waits for settled I/O."
     },
@@ -335,7 +366,7 @@
   ],
   "actions_per_event": 3,
   "config_declaration_fields": ["channel", "window_bytes", "window_messages", "message_bytes", "name_bytes"],
-  "action_metadata_stride": 272,
+  "action_metadata_stride": 304,
   "close_reasons": [
     {
       "name": "eof",

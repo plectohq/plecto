@@ -150,6 +150,20 @@ func main() {
 			manifest: []wire.Frame{declaration(3, "control", 4, 1, 4), ready}, outbound: "reject-unstarted-credit"},
 		{name: "settled close discards deferred CREDIT and releases an in-flight DATA buffer",
 			manifest: []wire.Frame{declaration(3, "control", 5, 2, 5), ready}, outbound: "close-deferred"},
+		{name: "outbound multipart crosses a part boundary across fragmented frames",
+			manifest: []wire.Frame{declaration(3, "control", 20_000, 2, 20_000), ready}, outbound: "fragmented-parts"},
+		{name: "outbound FIRST supports 64 parts including empty entries",
+			manifest: []wire.Frame{declaration(3, "control", 1, 1, 1), ready}, outbound: "max-parts"},
+		{name: "outbound exact 16 MiB fragmented message preserves every part",
+			manifest: []wire.Frame{declaration(3, "control", 16<<20, 2, 16<<20), ready}, outbound: "max-message"},
+		{name: "outbound rejects a part table whose sum differs from the payload",
+			manifest: []wire.Frame{declaration(3, "control", 8, 2, 8), ready}, outbound: "malformed-parts"},
+		{name: "CREDIT cannot be justified by an unfinished nonfinal fragment",
+			manifest: []wire.Frame{declaration(3, "control", 32761, 2, 32761), ready}, outbound: "credit-nonfinal"},
+		{name: "close during a nonfinal fragment settles and releases the send",
+			manifest: []wire.Frame{declaration(3, "control", 32761, 2, 32761), ready}, outbound: "close-nonfinal"},
+		{name: "fragmented LAST defers a mixed byte and slot CREDIT atomically",
+			manifest: []wire.Frame{declaration(3, "control", 32770, 3, 32770), ready}, outbound: "fragmented-deferred-mixed"},
 		{name: "all-empty DATA", manifest: []wire.Frame{control, ready},
 			data: &dataScenario{lengths: []uint32{0, 0}}},
 		{name: "peer loss with application-held delivery", manifest: []wire.Frame{control, ready},
@@ -593,18 +607,32 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 	}
 	var ledger buffer.Ledger
 
-	submit := func(data []byte, operation uint32) (buffer.Handle, bool, error) {
+	submitParts := func(data []byte, partLengths []uint32, operation uint32) (buffer.Handle, bool, error) {
+		if len(partLengths) == 0 || len(partLengths) > 64 {
+			return buffer.Handle{}, false, fmt.Errorf("invalid outbound test part count %d", len(partLengths))
+		}
+		var total uint64
+		for _, size := range partLengths {
+			total += uint64(size)
+		}
+		if total != uint64(len(data)) {
+			return buffer.Handle{}, false, fmt.Errorf("outbound test parts total %d, payload %d", total, len(data))
+		}
 		backing := append([]byte("xx"), data...)
 		backing = append(backing, "yy"...)
 		handle, ok := ledger.Adopt(backing)
 		if !ok {
 			return buffer.Handle{}, false, fmt.Errorf("test host could not allocate send buffer")
 		}
-		metadata := make([]byte, abi.EventSubmitSendSize)
+		metadata := make([]byte, abi.EventSubmitSendPartLength0+len(partLengths)*4)
 		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferSlot:], handle.Slot)
 		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferGeneration:], handle.Generation)
 		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferOffset:], 2)
 		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPayloadBytes:], uint32(len(data)))
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPartCount:], uint32(len(partLengths)))
+		for i, size := range partLengths {
+			binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPartLength0+i*4:], size)
+		}
 		record := eventRecord(abi.EventSubmitSend, operation, slot, generation, uint32(len(metadata)), scenario{})
 		binary.LittleEndian.PutUint32(record[abi.RecordLocalChannelID:], 7)
 		if err := writeBatch(input, 0, record[:], metadata); err != nil {
@@ -642,16 +670,17 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		}
 		return handle, true, nil
 	}
-
-	frameFor := func(data []byte) ([]byte, error) {
-		body := []byte{0, 1, 0, 0}
-		body = binary.BigEndian.AppendUint32(body, uint32(len(data)))
-		body = append(body, data...)
-		return (wire.Frame{Type: wire.Data, Flags: wire.First | wire.Last, Channel: remoteChannel, Body: body}).AppendTo(nil)
+	submit := func(data []byte, operation uint32) (buffer.Handle, bool, error) {
+		return submitParts(data, []uint32{uint32(len(data))}, operation)
 	}
 
-	start := func(handle buffer.Handle, data []byte, operation uint32, expected []byte) (uint32, []byte, uint32, error) {
-		writeOperation, available, cursor, err := readDataWrite(output, handle, data, operation, expected)
+	frameFor := func(data []byte) ([]byte, error) {
+		return outboundFrame(remoteChannel, wire.First|wire.Last, []uint32{uint32(len(data))}, data)
+	}
+
+	start := func(handle buffer.Handle, bufferOffset uint32, data []byte, operation uint32,
+		expected []byte) (uint32, []byte, uint32, error) {
+		writeOperation, available, cursor, err := readDataWrite(output, handle, bufferOffset, data, operation, expected)
 		if err != nil {
 			return 0, nil, 0, err
 		}
@@ -711,7 +740,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		if err != nil {
 			return 0, err
 		}
-		writeOperation, available, cursor, err := start(handle, data, operation, expected)
+		writeOperation, available, cursor, err := start(handle, 2, data, operation, expected)
 		if err != nil {
 			return 0, err
 		}
@@ -727,7 +756,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 					return header, err
 				}
 				writeOperation, available, cursor, err = writeDataSuffix(input, output, writeOperation, n, handle,
-					data, operation, expected)
+					2, data, operation, expected)
 				if err != nil {
 					return 0, err
 				}
@@ -790,7 +819,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			return fmt.Errorf("accepted-send setup failed: %v", err)
 		}
 		firstFrame, _ := frameFor([]byte("hi"))
-		if _, _, _, err := readDataWrite(output, h, []byte("hi"), 901, firstFrame); err != nil {
+		if _, _, _, err := readDataWrite(output, h, 2, []byte("hi"), 901, firstFrame); err != nil {
 			return err
 		}
 		rejectedHandle, secondAccepted, err := submit([]byte("hi"), 902)
@@ -841,7 +870,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			return fmt.Errorf("unstarted-send setup failed: %v", err)
 		}
 		firstFrame, _ := frameFor([]byte("hi"))
-		if _, _, _, err := readDataWrite(output, h, []byte("hi"), 901, firstFrame); err != nil {
+		if _, _, _, err := readDataWrite(output, h, 2, []byte("hi"), 901, firstFrame); err != nil {
 			return err
 		}
 		frame, _ := (wire.Frame{Type: wire.Credit, Channel: remoteChannel,
@@ -955,7 +984,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			return fmt.Errorf("second send was not admitted: %v", err)
 		}
 		expected, _ := frameFor([]byte("hi"))
-		writeOperation, available, _, err := start(h, []byte("hi"), 902, expected)
+		writeOperation, available, _, err := start(h, 2, []byte("hi"), 902, expected)
 		if err != nil {
 			return err
 		}
@@ -981,7 +1010,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			return fmt.Errorf("current message was not admitted: %v", err)
 		}
 		expected, _ := frameFor([]byte("x"))
-		writeOperation, available, _, err := start(h, []byte("x"), 902, expected)
+		writeOperation, available, _, err := start(h, 2, []byte("x"), 902, expected)
 		if err != nil {
 			return err
 		}
@@ -1015,6 +1044,386 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		_, err = finishWhole([]byte("1234"), 904, header, false)
 		return err
 	}
+	if mode == "fragmented-parts" {
+		partLengths := []uint32{16_373, 2}
+		data := []byte(strings.Repeat("a", int(partLengths[0])) + "bc")
+		handle, accepted, err := submitParts(data, partLengths, 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("fragmented multipart send was rejected: %v", err)
+		}
+		firstBytes := uint32(wire.MaxBodySize - 4 - 4*len(partLengths))
+		firstPayload := data[:firstBytes]
+		firstFrame, err := outboundFrame(remoteChannel, wire.First, partLengths, firstPayload)
+		if err != nil {
+			return err
+		}
+		writeOperation, available, _, err := start(handle, 2, firstPayload, 901, firstFrame)
+		if err != nil {
+			return err
+		}
+		written := append([]byte(nil), available[:23]...)
+		if err := completeWrite(input, writeOperation, 23); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		writeOperation, available, _, err = readDataWrite(output, handle, 2, firstPayload, 901, firstFrame)
+		if err != nil {
+			return err
+		}
+		if len(available) < 2 {
+			return fmt.Errorf("partial FIRST suffix cannot cross the table-to-payload boundary")
+		}
+		written = append(written, available[:2]...)
+		if err := completeWrite(input, writeOperation, 2); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		writeOperation, available, _, err = readDataWrite(output, handle, 2, firstPayload, 901, firstFrame)
+		if err != nil {
+			return err
+		}
+		written = append(written, available...)
+		if err := completeWrite(input, writeOperation, uint32(len(available))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		secondPayload := data[firstBytes:]
+		secondFrame, err := outboundFrame(remoteChannel, wire.Last, nil, secondPayload)
+		if err != nil {
+			return err
+		}
+		writeOperation, available, _, err = start(handle, 2+firstBytes, secondPayload, 901, secondFrame)
+		if err != nil {
+			return err
+		}
+		written = append(written, available[:5]...)
+		if err := completeWrite(input, writeOperation, 5); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		writeOperation, available, _, err = readDataWrite(output, handle, 2+firstBytes, secondPayload, 901, secondFrame)
+		if err != nil {
+			return err
+		}
+		written = append(written, available...)
+		if err := completeWrite(input, writeOperation, uint32(len(available))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 2); err != nil {
+			return err
+		}
+		action, done, err := readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 901 ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 1 {
+			return fmt.Errorf("fragmented send did not settle after LAST: %v", err)
+		}
+		_, release, err := readAction(output, abi.ActionReleaseBuffer)
+		if err != nil || binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]) != handle.Slot ||
+			binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferGeneration:]) != handle.Generation ||
+			!ledger.Release(handle) {
+			return fmt.Errorf("fragmented send released the wrong buffer: %v", err)
+		}
+		if err := verifyOutboundParts(written, remoteChannel, partLengths, data); err != nil {
+			return err
+		}
+		return nil
+	}
+	if mode == "malformed-parts" {
+		backing := []byte("xxpayloadyy")
+		handle, ok := ledger.Adopt(backing)
+		if !ok {
+			return fmt.Errorf("test host could not allocate malformed-send buffer")
+		}
+		metadata := make([]byte, abi.EventSubmitSendPartLength0+8)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferSlot:], handle.Slot)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferGeneration:], handle.Generation)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendBufferOffset:], 2)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPayloadBytes:], 7)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPartCount:], 2)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPartLength0:], 6)
+		binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPartLength0+4:], 0)
+		record := eventRecord(abi.EventSubmitSend, 901, slot, generation, uint32(len(metadata)), scenario{})
+		binary.LittleEndian.PutUint32(record[abi.RecordLocalChannelID:], 7)
+		if err := writeBatch(input, 0, record[:], metadata); err != nil {
+			return err
+		}
+		if err := expectStatus(output, -3); err != nil {
+			return err
+		}
+		if !ledger.Release(handle) {
+			return fmt.Errorf("host could not release buffer after invalid batch rejection")
+		}
+		return nil
+	}
+	if mode == "credit-nonfinal" || mode == "close-nonfinal" {
+		data := []byte(strings.Repeat("n", 32_761))
+		partLengths := []uint32{uint32(len(data))}
+		handle, accepted, err := submitParts(data, partLengths, 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("nonfinal control send was rejected: %v", err)
+		}
+		firstBytes := uint32(wire.MaxBodySize - 8)
+		firstPayload := data[:firstBytes]
+		firstFrame, err := outboundFrame(remoteChannel, wire.First, partLengths, firstPayload)
+		if err != nil {
+			return err
+		}
+		firstWrite, firstAvailable, _, err := start(handle, 2, firstPayload, 901, firstFrame)
+		if err != nil {
+			return err
+		}
+		if err := completeWrite(input, firstWrite, uint32(len(firstAvailable))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		secondPayload := data[firstBytes : firstBytes+wire.MaxBodySize]
+		secondFrame, err := outboundFrame(remoteChannel, 0, nil, secondPayload)
+		if err != nil {
+			return err
+		}
+		secondWrite, secondAvailable, _, err := start(handle, 2+firstBytes, secondPayload, 901, secondFrame)
+		if err != nil {
+			return err
+		}
+		if mode == "credit-nonfinal" {
+			frame, err := (wire.Frame{Type: wire.Credit, Channel: remoteChannel,
+				Body: binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 1), 1)}).AppendTo(nil)
+			if err != nil {
+				return err
+			}
+			if err := writeEvent(input, abi.EventMetadataRead, headerOperation, frame[:12], scenario{}); err != nil {
+				return err
+			}
+			if err := expectStatus(output, 1); err != nil {
+				return err
+			}
+			bodyOperation, err := request(output, abi.ActionReadDataMetadata, 8)
+			if err != nil {
+				return err
+			}
+			if err := writeEvent(input, abi.EventMetadataRead, bodyOperation, frame[12:], scenario{}); err != nil {
+				return err
+			}
+			if err := readSignal(output, abi.ActionAbortStream); err != nil {
+				return err
+			}
+			if err := writeEvent(input, abi.EventTransportClosed, 0,
+				binary.LittleEndian.AppendUint32(nil, abi.CloseCanceled), scenario{}); err != nil {
+				return err
+			}
+			if err := expectStatus(output, 3); err != nil {
+				return err
+			}
+			action, done, err := readAction(output, abi.ActionSendLocalDone)
+			if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 901 ||
+				binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 2 {
+				return fmt.Errorf("nonfinal CREDIT did not abort the active send: %v", err)
+			}
+			_, release, err := readAction(output, abi.ActionReleaseBuffer)
+			if err != nil || binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]) != handle.Slot ||
+				binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferGeneration:]) != handle.Generation ||
+				!ledger.Release(handle) {
+				return fmt.Errorf("nonfinal CREDIT abort released the wrong buffer: %v", err)
+			}
+			return readPeerClosedFor(output, slot, generation, abi.CloseProtocol)
+		}
+		if len(secondAvailable) < 1 || secondWrite == 0 {
+			return fmt.Errorf("nonfinal continuation writer did not start")
+		}
+		if err := writeEvent(input, abi.EventTransportClosed, 0,
+			binary.LittleEndian.AppendUint32(nil, abi.CloseCanceled), scenario{}); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 3); err != nil {
+			return err
+		}
+		action, done, err := readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 901 ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 2 {
+			return fmt.Errorf("close during nonfinal continuation did not fail the send: %v", err)
+		}
+		_, release, err := readAction(output, abi.ActionReleaseBuffer)
+		if err != nil || binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]) != handle.Slot ||
+			binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferGeneration:]) != handle.Generation ||
+			!ledger.Release(handle) {
+			return fmt.Errorf("close during nonfinal continuation released the wrong buffer: %v", err)
+		}
+		return readPeerClosedFor(output, slot, generation, abi.CloseCanceled)
+	}
+	if mode == "fragmented-deferred-mixed" {
+		header, err := finishWhole([]byte("old"), 900, headerOperation, false)
+		if err != nil {
+			return err
+		}
+		data := []byte(strings.Repeat("m", 32_761))
+		partLengths := []uint32{uint32(len(data))}
+		handle, accepted, err := submitParts(data, partLengths, 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("fragmented mixed-credit send was rejected: %v", err)
+		}
+		firstBytes := uint32(wire.MaxBodySize - 8)
+		firstPayload := data[:firstBytes]
+		firstFrame, err := outboundFrame(remoteChannel, wire.First, partLengths, firstPayload)
+		if err != nil {
+			return err
+		}
+		firstWrite, firstAvailable, _, err := start(handle, 2, firstPayload, 901, firstFrame)
+		if err != nil {
+			return err
+		}
+		if err := completeWrite(input, firstWrite, uint32(len(firstAvailable))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		secondOffset := firstBytes
+		secondPayload := data[secondOffset : secondOffset+wire.MaxBodySize]
+		secondFrame, err := outboundFrame(remoteChannel, 0, nil, secondPayload)
+		if err != nil {
+			return err
+		}
+		secondWrite, secondAvailable, _, err := start(handle, 2+secondOffset, secondPayload, 901, secondFrame)
+		if err != nil {
+			return err
+		}
+		rejected, secondAccepted, err := submit([]byte("busy"), 902)
+		if err != nil || secondAccepted {
+			return fmt.Errorf("a second send was admitted while a continuation was active: %v", err)
+		}
+		if _, ok := ledger.Bytes(rejected); !ok || !ledger.Release(rejected) {
+			return fmt.Errorf("busy between-fragment rejection lost caller buffer ownership")
+		}
+		if err := completeWrite(input, secondWrite, uint32(len(secondAvailable))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		lastOffset := secondOffset + wire.MaxBodySize
+		lastPayload := data[lastOffset:]
+		lastFrame, err := outboundFrame(remoteChannel, wire.Last, nil, lastPayload)
+		if err != nil {
+			return err
+		}
+		lastWrite, lastAvailable, _, err := start(handle, 2+lastOffset, lastPayload, 901, lastFrame)
+		if err != nil {
+			return err
+		}
+		header, err = receiveCredit(header, remoteChannel, 5, 1, true)
+		if err != nil {
+			return err
+		}
+		header, err = finish(lastWrite, uint32(len(lastAvailable)), append([]byte(nil), lastAvailable...), handle,
+			lastPayload, 901, lastFrame, 3, header)
+		if err != nil {
+			return err
+		}
+		tooMuch, accepted, err := submit([]byte(strings.Repeat("x", 12)), 903)
+		if err != nil || accepted {
+			return fmt.Errorf("deferred mixed CREDIT returned more than 11 bytes: %v", err)
+		}
+		if !ledger.Release(tooMuch) {
+			return fmt.Errorf("host could not release over-budget rejected send buffer")
+		}
+		if _, err := finishWhole([]byte(strings.Repeat("y", 11)), 904, header, false); err != nil {
+			return fmt.Errorf("deferred mixed CREDIT did not return exactly 11 bytes: %v", err)
+		}
+		return nil
+	}
+	if mode == "max-parts" || mode == "max-message" {
+		var partLengths []uint32
+		var data []byte
+		if mode == "max-parts" {
+			partLengths = make([]uint32, 64)
+			partLengths[len(partLengths)-1] = 1
+			data = []byte("x")
+		} else {
+			partLengths = []uint32{8 << 20, 0, 8 << 20}
+			data = make([]byte, 16<<20)
+			for index := range data {
+				data[index] = byte(index % 251)
+			}
+		}
+		handle, accepted, err := submitParts(data, partLengths, 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("boundary send was rejected: %v", err)
+		}
+		var stream []byte
+		var offset uint32
+		for frameIndex := 0; ; frameIndex++ {
+			first := frameIndex == 0
+			prefixBytes := uint32(0)
+			flags := uint8(0)
+			if first {
+				prefixBytes = uint32(4 + 4*len(partLengths))
+				flags = wire.First
+			}
+			capacity := uint32(wire.MaxBodySize) - prefixBytes
+			remaining := uint32(len(data)) - offset
+			chunk := remaining
+			if chunk > capacity {
+				chunk = capacity
+			}
+			last := offset+chunk == uint32(len(data))
+			if last {
+				flags |= wire.Last
+			}
+			if frameIndex != 0 && last {
+				flags = wire.Last
+			}
+			payload := data[offset : offset+chunk]
+			frame, err := outboundFrame(remoteChannel, flags, func() []uint32 {
+				if first {
+					return partLengths
+				}
+				return nil
+			}(), payload)
+			if err != nil {
+				return err
+			}
+			writeOperation, available, _, err := start(handle, 2+offset, payload, 901, frame)
+			if err != nil {
+				return err
+			}
+			stream = append(stream, available...)
+			if err := completeWrite(input, writeOperation, uint32(len(available))); err != nil {
+				return err
+			}
+			if last {
+				break
+			}
+			if err := expectStatus(output, 1); err != nil {
+				return err
+			}
+			offset += chunk
+		}
+		if err := expectStatus(output, 2); err != nil {
+			return err
+		}
+		action, done, err := readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 901 ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 1 {
+			return fmt.Errorf("boundary send did not settle after LAST: %v", err)
+		}
+		_, release, err := readAction(output, abi.ActionReleaseBuffer)
+		if err != nil || binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]) != handle.Slot ||
+			binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferGeneration:]) != handle.Generation ||
+			!ledger.Release(handle) {
+			return fmt.Errorf("boundary send released the wrong buffer: %v", err)
+		}
+		return verifyOutboundParts(stream, remoteChannel, partLengths, data)
+	}
 	if mode == "close-deferred" {
 		_, err := finishWhole([]byte("1234"), 901, headerOperation, false)
 		if err != nil {
@@ -1025,7 +1434,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			return fmt.Errorf("close-deferred send setup failed: %v", err)
 		}
 		expected, _ := frameFor([]byte("x"))
-		writeOperation, available, _, err := start(h, []byte("x"), 902, expected)
+		writeOperation, available, _, err := start(h, 2, []byte("x"), 902, expected)
 		if err != nil || writeOperation == 0 || len(available) == 0 {
 			return fmt.Errorf("close-deferred DATA writer did not start: %v", err)
 		}
@@ -1055,43 +1464,129 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 	return fmt.Errorf("unknown outbound test mode %q", mode)
 }
 
+func outboundFrame(channel uint32, flags uint8, partLengths []uint32, payload []byte) ([]byte, error) {
+	body := make([]byte, 0, 4+4*len(partLengths)+len(payload))
+	if flags&wire.First != 0 {
+		if len(partLengths) == 0 || len(partLengths) > 64 {
+			return nil, fmt.Errorf("outbound FIRST has invalid part count %d", len(partLengths))
+		}
+		body = binary.BigEndian.AppendUint16(body, uint16(len(partLengths)))
+		body = binary.BigEndian.AppendUint16(body, 0)
+		for _, size := range partLengths {
+			body = binary.BigEndian.AppendUint32(body, size)
+		}
+	} else if len(partLengths) != 0 {
+		return nil, fmt.Errorf("outbound continuation has a part table")
+	}
+	body = append(body, payload...)
+	return (wire.Frame{Type: wire.Data, Flags: flags, Channel: channel, Body: body}).AppendTo(nil)
+}
+
+func verifyOutboundParts(stream []byte, channel uint32, lengths []uint32, expected []byte) error {
+	reader := bytes.NewReader(stream)
+	var message []byte
+	var frameIndex uint32
+	for reader.Len() > 0 {
+		frame, err := wire.ReadFrame(reader)
+		if err != nil {
+			return fmt.Errorf("Go wire decoder rejected emitted frame %d: %w", frameIndex, err)
+		}
+		wantFlags := uint8(0)
+		if frameIndex == 0 {
+			wantFlags = wire.First
+		}
+		if frameIndex > 0 && reader.Len() == 0 {
+			wantFlags = wire.Last
+		}
+		if frameIndex == 0 && reader.Len() == 0 {
+			wantFlags |= wire.Last
+		}
+		if frame.Type != wire.Data || frame.Channel != channel || frame.Flags != wantFlags {
+			return fmt.Errorf("emitted frame %d has type, channel or flags mismatch", frameIndex)
+		}
+		if frameIndex == 0 {
+			if len(frame.Body) < 4 || binary.BigEndian.Uint16(frame.Body[2:4]) != 0 ||
+				int(binary.BigEndian.Uint16(frame.Body[:2])) != len(lengths) ||
+				len(frame.Body) < 4+4*len(lengths) {
+				return fmt.Errorf("Go wire decoder observed invalid multipart FIRST metadata")
+			}
+			for i, size := range lengths {
+				if binary.BigEndian.Uint32(frame.Body[4+i*4:]) != size {
+					return fmt.Errorf("Go wire decoder observed part %d length mismatch", i)
+				}
+			}
+			message = append(message, frame.Body[4+4*len(lengths):]...)
+		} else {
+			message = append(message, frame.Body...)
+		}
+		frameIndex++
+	}
+	if frameIndex == 0 || !bytes.Equal(message, expected) {
+		return fmt.Errorf("Go wire decoder reconstructed %d frames and %d bytes, want nonzero frames and %d bytes",
+			frameIndex, len(message), len(expected))
+	}
+	var offset uint64
+	for index, size := range lengths {
+		end := offset + uint64(size)
+		if end > uint64(len(expected)) || !bytes.Equal(message[offset:end], expected[offset:end]) {
+			return fmt.Errorf("Go wire decoder reconstructed part %d incorrectly", index)
+		}
+		offset = end
+	}
+	if offset != uint64(len(expected)) {
+		return fmt.Errorf("Go wire decoder reconstructed %d payload bytes, want %d", offset, len(expected))
+	}
+	return nil
+}
+
 func writeDataSuffix(input io.Writer, output io.Reader, operation, written uint32, handle buffer.Handle,
-	payload []byte, sendOperation uint32, expected []byte) (uint32, []byte, uint32, error) {
+	bufferOffset uint32, payload []byte, sendOperation uint32, expected []byte) (uint32, []byte, uint32, error) {
 	if err := completeWrite(input, operation, written); err != nil {
 		return 0, nil, 0, err
 	}
 	if err := expectStatus(output, 1); err != nil {
 		return 0, nil, 0, err
 	}
-	return readDataWrite(output, handle, payload, sendOperation, expected)
+	return readDataWrite(output, handle, bufferOffset, payload, sendOperation, expected)
 }
 
-func readDataWrite(output io.Reader, handle buffer.Handle, payload []byte, sendOperation uint32,
-	expected []byte) (uint32, []byte, uint32, error) {
+func readDataWrite(output io.Reader, handle buffer.Handle, bufferOffset uint32, payload []byte,
+	sendOperation uint32, expected []byte) (uint32, []byte, uint32, error) {
 	record, metadata, err := readAction(output, abi.ActionWriteDataFrame)
 	if err != nil {
 		return 0, nil, 0, err
 	}
-	if len(metadata) != abi.ActionWriteDataFrameMaxPayloadBytes ||
+	prefix := metadata[:abi.ActionWriteDataFrameBufferSlot]
+	flags := expected[3]
+	prefixBytes := uint32(12)
+	if flags&wire.First != 0 {
+		if len(prefix) < 16 {
+			return 0, nil, 0, fmt.Errorf("outbound FIRST prefix is truncated")
+		}
+		partCount := uint32(binary.BigEndian.Uint16(prefix[12:14]))
+		prefixBytes += 4 + partCount*4
+	}
+	if prefixBytes > uint32(len(prefix)) || uint32(len(expected)) < prefixBytes ||
+		len(metadata) != abi.ActionWriteDataFrameMaxPayloadBytes ||
 		binary.LittleEndian.Uint32(record[abi.RecordLocalChannelID:]) != 7 ||
 		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameBufferSlot:]) != handle.Slot ||
 		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameBufferGeneration:]) != handle.Generation ||
-		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameBufferOffset:]) != 2 ||
+		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameBufferOffset:]) != bufferOffset ||
 		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFramePayloadBytes:]) != uint32(len(payload)) ||
 		binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameSendOperationID:]) != sendOperation ||
-		!bytes.Equal(metadata[:20], expected[:20]) {
+		!bytes.Equal(prefix[:prefixBytes], expected[:prefixBytes]) {
 		return 0, nil, 0, fmt.Errorf("outbound DATA action did not preserve the exact prefix or pinned range")
 	}
 	cursor := binary.LittleEndian.Uint32(metadata[abi.ActionWriteDataFrameFrameOffset:])
-	if cursor > uint32(len(expected)) || uint32(len(expected)) != uint32(20+len(payload)) {
+	if cursor > uint32(len(expected)) || uint32(len(expected)) != prefixBytes+uint32(len(payload)) {
 		return 0, nil, 0, fmt.Errorf("outbound DATA action cursor or frame size is invalid")
 	}
 	var available []byte
-	if cursor < 20 {
-		available = append(available, metadata[cursor:20]...)
+	if cursor < prefixBytes {
+		available = append(available, prefix[cursor:prefixBytes]...)
 		available = append(available, payload...)
 	} else {
-		available = append(available, payload[cursor-20:]...)
+		available = append(available, payload[cursor-prefixBytes:]...)
 	}
 	if !bytes.Equal(available, expected[cursor:]) {
 		return 0, nil, 0, fmt.Errorf("DATA write suffix differs at frame offset %d", cursor)

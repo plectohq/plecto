@@ -34,6 +34,18 @@ struct assembly {
     uint8_t delivered;
 };
 
+struct outbound_message {
+    uint32_t operation;
+    uint32_t channel;
+    uint32_t buffer_slot;
+    uint32_t buffer_generation;
+    uint32_t buffer_offset;
+    uint32_t payload_bytes;
+    uint32_t part_count;
+    uint32_t part_lengths[MAX_PARTS];
+    uint8_t active;
+};
+
 enum write_phase { WRITE_HELLO, WRITE_DECLARE, WRITE_READY, WRITE_CREDIT, WRITE_DATA, WRITE_DONE };
 
 struct connection {
@@ -70,6 +82,7 @@ struct connection {
     uint32_t send_frame_payload_offset;
     uint32_t send_frame_payload_bytes;
     uint8_t send_started;
+    struct outbound_message queued_send;
     uint8_t deferred_credit;
     uint32_t deferred_credit_channel;
     uint32_t deferred_credit_bytes;
@@ -740,6 +753,62 @@ static void clear_send(struct connection *conn) {
     conn->send_started = 0;
 }
 
+static void promote_queued_send(uint32_t slot) {
+    struct connection *conn = &connections[slot];
+    struct outbound_message *queued = &conn->queued_send;
+    conn->send_operation = queued->operation;
+    conn->send_channel = queued->channel;
+    conn->send_buffer_slot = queued->buffer_slot;
+    conn->send_buffer_generation = queued->buffer_generation;
+    conn->send_buffer_offset = queued->buffer_offset;
+    conn->send_payload_bytes = queued->payload_bytes;
+    conn->send_part_count = queued->part_count;
+    for (uint32_t i = 0; i < queued->part_count; i++) {
+        conn->send_part_lengths[i] = queued->part_lengths[i];
+        queued->part_lengths[i] = 0;
+    }
+    queued->active = 0;
+    queued->operation = 0;
+    queued->channel = 0;
+    queued->buffer_slot = 0;
+    queued->buffer_generation = 0;
+    queued->buffer_offset = 0;
+    queued->payload_bytes = 0;
+    queued->part_count = 0;
+    conn->send_frame_payload_offset = 0;
+    conn->send_frame_payload_bytes = 0;
+    conn->send_started = 0;
+    conn->write_phase = WRITE_DATA;
+    prepare_data_frame(conn);
+    emit_write(slot);
+}
+
+static void release_queued_send(uint32_t slot, uint32_t result) {
+    struct connection *conn = &connections[slot];
+    struct outbound_message *queued = &conn->queued_send;
+    if (!queued->active) {
+        return;
+    }
+    uint8_t done[PLECTO_ABI_ACTION_SEND_LOCAL_DONE_SIZE];
+    uint8_t release[PLECTO_ABI_ACTION_RELEASE_BUFFER_SIZE];
+    write_u32(done + PLECTO_ABI_ACTION_SEND_LOCAL_DONE_RESULT, result);
+    write_u32(release + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_SLOT, queued->buffer_slot);
+    write_u32(release + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_GENERATION, queued->buffer_generation);
+    emit(PLECTO_ABI_ACTION_SEND_LOCAL_DONE, slot, queued->operation, 0, done, sizeof(done));
+    emit(PLECTO_ABI_ACTION_RELEASE_BUFFER, slot, queued->operation, queued->channel, release, sizeof(release));
+    queued->active = 0;
+    queued->operation = 0;
+    queued->channel = 0;
+    queued->buffer_slot = 0;
+    queued->buffer_generation = 0;
+    queued->buffer_offset = 0;
+    queued->payload_bytes = 0;
+    for (uint32_t i = 0; i < queued->part_count; i++) {
+        queued->part_lengths[i] = 0;
+    }
+    queued->part_count = 0;
+}
+
 static void release_send(uint32_t slot, uint32_t result) {
     struct connection *conn = &connections[slot];
     uint8_t done[PLECTO_ABI_ACTION_SEND_LOCAL_DONE_SIZE];
@@ -751,6 +820,9 @@ static void release_send(uint32_t slot, uint32_t result) {
     emit(PLECTO_ABI_ACTION_SEND_LOCAL_DONE, slot, operation, 0, done, sizeof(done));
     emit(PLECTO_ABI_ACTION_RELEASE_BUFFER, slot, operation, conn->send_channel, release, sizeof(release));
     clear_send(conn);
+    if (result == 1 && conn->queued_send.active) {
+        promote_queued_send(slot);
+    }
 }
 
 static void start_credit_write(uint32_t slot) {
@@ -800,9 +872,6 @@ static void submit_send(uint32_t slot, const uint8_t *event) {
     uint32_t reason = 0;
     if (conn->phase == ABORTED || conn->phase == CLOSED || conn->negotiation_deadline != 0) {
         reason = 1;
-    } else if (conn->send_operation != 0 || conn->write_phase != WRITE_DONE || conn->write_operation != 0 ||
-               conn->deferred_credit) {
-        reason = 2;
     } else if (channel == 0 || channel > MAX_CHANNELS || local_manifest[channel - 1].name_size == 0 ||
                conn->remote_ids[channel - 1] == 0) {
         reason = 3;
@@ -814,6 +883,12 @@ static void submit_send(uint32_t slot, const uint8_t *event) {
         } else if (conn->send_available_bytes[channel - 1] < payload_bytes ||
                    conn->send_available_slots[channel - 1] == 0) {
             reason = 6;
+        } else if (conn->deferred_credit || (conn->send_operation != 0 && conn->queued_send.active) ||
+                   (conn->send_operation == 0 &&
+                    (conn->write_phase != WRITE_DONE || conn->write_operation != 0)) ||
+                   operation == conn->send_operation ||
+                   (conn->queued_send.active && operation == conn->queued_send.operation)) {
+            reason = 2;
         }
     }
     if (reason != 0) {
@@ -824,8 +899,24 @@ static void submit_send(uint32_t slot, const uint8_t *event) {
     uint32_t index = channel - 1;
     conn->send_available_bytes[index] -= payload_bytes;
     conn->send_available_slots[index]--;
-    conn->send_reserved_bytes[index] = payload_bytes;
-    conn->send_reserved_slots[index] = 1;
+    conn->send_reserved_bytes[index] += payload_bytes;
+    conn->send_reserved_slots[index]++;
+    if (conn->send_operation != 0) {
+        struct outbound_message *queued = &conn->queued_send;
+        queued->active = 1;
+        queued->operation = operation;
+        queued->channel = channel;
+        queued->buffer_slot = buffer_slot;
+        queued->buffer_generation = buffer_generation;
+        queued->buffer_offset = buffer_offset;
+        queued->payload_bytes = payload_bytes;
+        queued->part_count = part_count;
+        for (uint32_t i = 0; i < part_count; i++) {
+            queued->part_lengths[i] = read_u32(payload + PLECTO_ABI_EVENT_SUBMIT_SEND_PART_LENGTH_0 + i * 4);
+        }
+        emit_send_result(slot, operation, 1, 0);
+        return;
+    }
     conn->send_operation = operation;
     conn->send_channel = channel;
     conn->send_buffer_slot = buffer_slot;
@@ -902,7 +993,7 @@ static void complete_write(uint32_t slot, const uint8_t *payload) {
             target == 0 || conn->send_outstanding_bytes[index] > target->window_bytes ||
             conn->send_payload_bytes > target->window_bytes - conn->send_outstanding_bytes[index] ||
             conn->send_outstanding_slots[index] >= target->window_messages ||
-            conn->send_reserved_slots[index] != 1 || conn->send_reserved_bytes[index] != conn->send_payload_bytes ||
+            conn->send_reserved_slots[index] == 0 || conn->send_reserved_bytes[index] < conn->send_payload_bytes ||
             UINT64_MAX - conn->send_outstanding_bytes[index] < conn->send_payload_bytes ||
             conn->send_outstanding_slots[index] == UINT64_MAX) {
             abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
@@ -915,14 +1006,23 @@ static void complete_write(uint32_t slot, const uint8_t *payload) {
         conn->write_phase = WRITE_DONE;
         if (conn->deferred_credit) {
             uint32_t deferred_index = conn->deferred_credit_channel - 1;
+            const struct declaration *deferred_target = deferred_index < MAX_CHANNELS &&
+                                                                 conn->remote_ids[deferred_index] != 0
+                                                             ? &conn->manifest[conn->remote_ids[deferred_index] - 1]
+                                                             : 0;
             if (deferred_index != index || conn->send_outstanding_bytes[index] < conn->deferred_credit_bytes ||
                 conn->send_outstanding_slots[index] < conn->deferred_credit_slots ||
-                conn->deferred_credit_bytes > conn->manifest[conn->remote_ids[index] - 1].window_bytes ||
-                conn->deferred_credit_slots > conn->manifest[conn->remote_ids[index] - 1].window_messages ||
+                deferred_target == 0 || conn->send_reserved_bytes[index] > deferred_target->window_bytes ||
                 conn->send_available_bytes[index] >
-                    conn->manifest[conn->remote_ids[index] - 1].window_bytes - conn->deferred_credit_bytes ||
+                    deferred_target->window_bytes - conn->send_reserved_bytes[index] ||
+                conn->deferred_credit_bytes > deferred_target->window_bytes - conn->send_available_bytes[index] -
+                                                  conn->send_reserved_bytes[index] ||
+                conn->send_reserved_slots[index] > deferred_target->window_messages ||
                 conn->send_available_slots[index] >
-                    conn->manifest[conn->remote_ids[index] - 1].window_messages - conn->deferred_credit_slots) {
+                    deferred_target->window_messages - conn->send_reserved_slots[index] ||
+                conn->deferred_credit_slots > deferred_target->window_messages -
+                                                  conn->send_available_slots[index] -
+                                                  conn->send_reserved_slots[index]) {
                 abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
                 return;
             }
@@ -944,6 +1044,9 @@ static void complete_write(uint32_t slot, const uint8_t *payload) {
             }
         } else {
             start_credit_write(slot);
+            if (conn->phase == DATA_HEADER && conn->write_phase == WRITE_DONE && conn->operation == 0) {
+                emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
+            }
         }
     } else if (conn->write_phase == WRITE_CREDIT) {
         uint32_t index = conn->write_credit_channel - 1;
@@ -1122,16 +1225,33 @@ static void complete_credit_read(uint32_t slot, const uint8_t *payload) {
         return;
     }
 
-    uint64_t combined_bytes = outstanding_bytes + conn->send_reserved_bytes[index];
-    uint64_t combined_slots = outstanding_slots + conn->send_reserved_slots[index];
+    uint64_t active_bytes = conn->send_operation != 0 && conn->send_channel == index + 1
+                                ? conn->send_payload_bytes
+                                : 0;
+    uint64_t active_slots = conn->send_operation != 0 && conn->send_channel == index + 1 ? 1 : 0;
+    if (conn->send_reserved_bytes[index] < active_bytes || conn->send_reserved_slots[index] < active_slots) {
+        abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
+        return;
+    }
+    uint64_t queued_bytes = conn->send_reserved_bytes[index] - active_bytes;
+    uint64_t queued_slots = conn->send_reserved_slots[index] - active_slots;
+    if (outstanding_bytes > target->window_bytes || active_bytes > target->window_bytes - outstanding_bytes ||
+        outstanding_slots > target->window_messages || active_slots > target->window_messages - outstanding_slots) {
+        abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
+        return;
+    }
+    uint64_t combined_bytes = outstanding_bytes + active_bytes;
+    uint64_t combined_slots = outstanding_slots + active_slots;
     if (conn->deferred_credit || conn->send_operation == 0 || !conn->send_started ||
         conn->write_phase != WRITE_DATA || conn->write_operation == 0 || conn->send_channel != index + 1 ||
         conn->send_frame_payload_offset + conn->send_frame_payload_bytes != conn->send_payload_bytes ||
         bytes > combined_bytes || slots > combined_slots ||
-        conn->send_available_bytes[index] > target->window_bytes ||
-        bytes > target->window_bytes - conn->send_available_bytes[index] ||
-        conn->send_available_slots[index] > target->window_messages ||
-        slots > target->window_messages - conn->send_available_slots[index]) {
+        queued_bytes > target->window_bytes ||
+        conn->send_available_bytes[index] > target->window_bytes - queued_bytes ||
+        bytes > target->window_bytes - conn->send_available_bytes[index] - queued_bytes ||
+        queued_slots > target->window_messages ||
+        conn->send_available_slots[index] > target->window_messages - queued_slots ||
+        slots > target->window_messages - conn->send_available_slots[index] - queued_slots) {
         abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
         return;
     }
@@ -1374,6 +1494,7 @@ static void transport_closed(uint32_t slot, uint32_t reason) {
     if (conn->send_operation != 0) {
         release_send(slot, 2);
     }
+    release_queued_send(slot, 2);
     for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
         conn->credit_pending_bytes[i] = 0;
         conn->credit_pending_slots[i] = 0;
@@ -1443,6 +1564,17 @@ static void attach(uint32_t slot, uint32_t generation) {
     conn->deferred_credit_channel = 0;
     conn->deferred_credit_bytes = 0;
     conn->deferred_credit_slots = 0;
+    conn->queued_send.active = 0;
+    conn->queued_send.operation = 0;
+    conn->queued_send.channel = 0;
+    conn->queued_send.buffer_slot = 0;
+    conn->queued_send.buffer_generation = 0;
+    conn->queued_send.buffer_offset = 0;
+    conn->queued_send.payload_bytes = 0;
+    for (uint32_t i = 0; i < MAX_PARTS; i++) {
+        conn->queued_send.part_lengths[i] = 0;
+    }
+    conn->queued_send.part_count = 0;
     clear_send(conn);
 
     emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
@@ -1518,7 +1650,7 @@ _Static_assert(PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES <= PLECTO_ABI_ACT
                "all action payloads fit their metadata stride");
 _Static_assert(PLECTO_ABI_ACTION_DELIVER_SIZE + MAX_PARTS * 4 <= PLECTO_ABI_ACTION_DELIVER_MAX_PAYLOAD_BYTES,
                "delivery metadata must fit all part lengths");
-_Static_assert(PLECTO_ABI_ACTIONS_PER_EVENT == 3, "readiness can emit three actions");
+_Static_assert(PLECTO_ABI_ACTIONS_PER_EVENT >= 5, "two queued sends can emit five actions on close");
 _Static_assert(PLECTO_ABI_WIRE_HEADER_BYTES + MAX_DECLARATION <= PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES,
                "a declaration must fit a frame write");
 _Static_assert(PLECTO_ABI_ACTION_READ_HEADER_SIZE == PLECTO_ABI_ACTION_READ_HELLO_SIZE &&

@@ -82,14 +82,15 @@ active during CREDIT output, but must hold that completion until every queued CR
 the final write completion before the held header, or discards the header after settled write failure or close.
 This ordering prevents a peer from using CREDIT before the core accounts for it.
 
-The reference core has a single-recipient outbound send gate. `submit_send` names one local channel, one
-generation-checked packed buffer and an ordered list of one to 64 part lengths. The host validates the buffer
-range against its capacity. The core checks that the lengths sum to the payload size, maps the local channel name
-to the peer's declared receive ID, and checks the peer's message limit and byte/message credit. Rejected
-submissions retain caller ownership. Acceptance transfers one host reference and reserves the full payload byte
-count and one message slot before emitting FIRST. The accepted response supplies the first `write_data_frame`
-action. The serialized connection owner copies each frame action, submits `send_write_started`, then starts that
-frame's I/O before processing any queued read completion.
+The reference core has a single-recipient outbound send gate with one active message and one waiting message per
+connection. `submit_send` names one local channel, one generation-checked packed buffer and an ordered list of
+one to 64 part lengths. The host validates the buffer range against its capacity. The core checks that the lengths
+sum to the payload size, maps the local channel name to the peer's declared receive ID, and checks the peer's
+message limit and byte/message credit. Rejected submissions retain caller ownership. Acceptance transfers one
+host reference and reserves the full payload byte count and one message slot. The active message emits its first
+`write_data_frame` action immediately. A waiting message emits only its accepted `send_result`; its first frame
+starts after the active message settles locally. The serialized connection owner copies each frame action,
+submits `send_write_started`, then starts that frame's I/O before processing any queued read completion.
 
 The action carries a 272-byte prefix area, padded after the actual DATA header and FIRST part table, followed by
 the generation-checked buffer slice for that frame and its whole-frame cursor. FIRST carries every part length.
@@ -101,19 +102,25 @@ The host keeps the packed message buffer pinned through every frame.
 After LAST is locally written, the core moves the reserved credit to wire-outstanding credit, emits
 `send_local_done` and releases the accepted buffer exactly once. That result reports local write settlement; it
 does not acknowledge remote receipt or delivery. If the transport fails, the host first settles all I/O and then
-reports closure. The core reports local failure and releases any accepted handle only after that event.
+reports closure. The core reports local failure and releases each accepted handle only after that event. A
+successful active send emits its completion and release before starting the waiting send. A settled close emits
+one failed completion and release for each accepted message. The action region holds up to five actions per input
+event for this close case.
 Cancellation before submission emits no action and retains caller ownership. Acceptance cannot be canceled by
 retracting bytes; an explicit disconnect instead follows the settled-close path.
 
 The core accepts inbound CREDIT by the peer's receive ID and maps it back to the matching local channel name.
 It applies a returned byte-and-slot pair immediately when both values fit fully written outstanding DATA. A
-pair that depends on the current same-channel final LAST frame is held only while that write is active. The host
+pair that also depends on the active same-channel final LAST frame is held only while that write is active;
+queued, unstarted messages never justify CREDIT. The host
 may read at most the 12-byte header and its 8-byte CREDIT body while the frame is unresolved. It does not read a
 second frame until the deferred pair is settled after full local write completion. A partial or accepted-but-
 unstarted send cannot justify a CREDIT. Incorrect IDs, zero returned slots and over-returned credit abort the
 connection.
 
 This remains an internal reference-core gate. Its packed-buffer representation is narrower than a general
-scatter/gather API, and it supports one outbound message at a time. It has no outbound queue, public cancellation
-API, real transport adapter, network interoperability or fairness proof. The Go-to-native replay checks the
-schema boundary and bounded host model, not a production network connection.
+scatter/gather API, and its outbound queue holds at most two messages per connection. It has no public
+cancellation API, real transport adapter, network interoperability or fairness proof. The Go-to-native replay
+checks the schema boundary and bounded host model, not a production network connection.
+The current reference gate rejects a new submission as busy while it holds a deferred CREDIT pair for an
+in-flight final frame. That restriction preserves the earlier one-send transition and is not a wire requirement.

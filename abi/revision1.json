@@ -28,13 +28,13 @@
       "name": "actions",
       "id": 4,
       "offset": 10328,
-      "capacity": 1536
+      "capacity": 2560
     },
     {
       "name": "output_metadata",
       "id": 5,
-      "offset": 11864,
-      "capacity": 14592
+      "offset": 12888,
+      "capacity": 24320
     }
   ],
   "config_fields": ["connection_slots", "declaration_count", "negotiation_timeout_micros", "receive_payload_low", "receive_payload_high", "receive_slots_low", "receive_slots_high", "receive_metadata_low", "receive_metadata_high", "assembly_timeout_micros_low", "assembly_timeout_micros_high"],
@@ -150,7 +150,7 @@
         "part_length_60", "part_length_61", "part_length_62", "part_length_63"
       ],
       "max_payload_bytes": 276,
-      "legal_state": "The host has validated a live packed buffer generation and range against its capacity. The part count is 1–64, the checked part-length sum equals payload_bytes, and all message, frame, byte-credit and slot-credit limits fit before reservation. The connection is ready, has no accepted outbound message, and the local channel maps to a remote declaration.",
+      "legal_state": "The host has validated a live packed buffer generation and range against its capacity. The part count is 1–64, the checked part-length sum equals payload_bytes, and all message, frame, byte-credit and slot-credit limits fit before reservation. The connection is ready, its two-message per-peer outbound queue has room, no CREDIT pair is deferred, and the local channel maps to a remote declaration.",
       "ownership": "Rejection retains caller ownership. Acceptance transfers one host reference for the exact buffer generation and range until send_local_done and release_buffer.",
       "error": "Malformed ABI records are batch errors; protocol or credit violations abort the connection."
     },
@@ -364,7 +364,7 @@
       "error": "An accepted handle is never released before transport settlement."
     }
   ],
-  "actions_per_event": 3,
+  "actions_per_event": 5,
   "config_declaration_fields": ["channel", "window_bytes", "window_messages", "message_bytes", "name_bytes"],
   "action_metadata_stride": 304,
   "close_reasons": [

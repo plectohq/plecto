@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -229,8 +230,27 @@ func main() {
 		{name: "wrong generation", abiOffset: abi.RecordGeneration, abiValue: generation + 1},
 		{name: "out-of-range offset", abiOffset: abi.RecordMetadataOffset, abiValue: 0xffffffff},
 	}
+	replayOnly := os.Getenv("PLECTO_REPLAY_ONLY")
+	tracePath := os.Getenv("PLECTO_REPLAY_TRACE_OUT")
+	if tracePath != "" && replayOnly == "" {
+		fmt.Fprintln(os.Stderr, "PLECTO_REPLAY_TRACE_OUT requires PLECTO_REPLAY_ONLY")
+		os.Exit(2)
+	}
+	if replayOnly != "" {
+		selected := make([]scenario, 0, 1)
+		for _, test := range scenarios {
+			if test.name == replayOnly {
+				selected = append(selected, test)
+			}
+		}
+		if len(selected) != 1 {
+			fmt.Fprintf(os.Stderr, "scenario selector matched %d entries, want exactly one\n", len(selected))
+			os.Exit(2)
+		}
+		scenarios = selected
+	}
 	for _, test := range scenarios {
-		if err := replay(os.Args[1], test); err != nil {
+		if err := replay(os.Args[1], test, tracePath); err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", test.name, err)
 			os.Exit(1)
 		}
@@ -292,7 +312,15 @@ type outboundTestPeer struct {
 	remoteID   uint32
 }
 
-func replay(nativeRunner string, test scenario) error {
+type replayTrace struct {
+	Scenario string `json:"scenario"`
+	Input    []byte `json:"input"`
+	Actions  []byte `json:"actions"`
+	Delivery []byte `json:"delivery"`
+	Credit   []byte `json:"credit"`
+}
+
+func replay(nativeRunner string, test scenario, tracePath string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, nativeRunner)
@@ -308,7 +336,16 @@ func replay(nativeRunner string, test scenario) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	replayErr := exchange(input, output, test)
+	var trace *replayTrace
+	var inputCapture, actionCapture bytes.Buffer
+	var eventInput io.Writer = input
+	var actionOutput io.Reader = output
+	if tracePath != "" {
+		trace = &replayTrace{Scenario: test.name}
+		eventInput = io.MultiWriter(input, &inputCapture)
+		actionOutput = io.TeeReader(output, &actionCapture)
+	}
+	replayErr := exchange(eventInput, actionOutput, test, trace)
 	input.Close()
 	if replayErr != nil {
 		cancel()
@@ -317,10 +354,94 @@ func replay(nativeRunner string, test scenario) error {
 	if replayErr != nil {
 		return replayErr
 	}
-	return waitErr
+	if waitErr != nil {
+		return waitErr
+	}
+	if trace != nil {
+		trace.Input = inputCapture.Bytes()
+		trace.Actions = actionCapture.Bytes()
+		trace.Actions, replayErr = normalizeActionTrace(trace.Actions)
+		if replayErr != nil {
+			return replayErr
+		}
+		encoded, encodeErr := json.Marshal(trace)
+		if encodeErr != nil {
+			return encodeErr
+		}
+		if writeErr := os.WriteFile(tracePath, encoded, 0600); writeErr != nil {
+			return writeErr
+		}
+	}
+	return nil
 }
 
-func exchange(input io.Writer, output io.Reader, test scenario) error {
+func normalizeActionTrace(raw []byte) ([]byte, error) {
+	canonical := make([]byte, 0, len(raw))
+	for cursor := 0; cursor < len(raw); {
+		if len(raw)-cursor < 4 {
+			return nil, fmt.Errorf("action trace ends inside a step result")
+		}
+		status := int32(binary.LittleEndian.Uint32(raw[cursor:]))
+		canonical = append(canonical, raw[cursor:cursor+4]...)
+		cursor += 4
+		if status < 0 {
+			continue
+		}
+		if status > abi.BatchSlots*abi.ActionsPerEvent {
+			return nil, fmt.Errorf("action trace has impossible step result %d", status)
+		}
+		for actionIndex := int32(0); actionIndex < status; actionIndex++ {
+			if len(raw)-cursor < abi.RecordSize {
+				return nil, fmt.Errorf("action trace ends inside action %d", actionIndex)
+			}
+			record := append([]byte(nil), raw[cursor:cursor+abi.RecordSize]...)
+			kind := binary.LittleEndian.Uint32(record[abi.RecordKind:])
+			metadataBytes := binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:])
+			cursor += abi.RecordSize
+			if uint64(metadataBytes) > uint64(len(raw)-cursor) {
+				return nil, fmt.Errorf("action trace metadata exceeds remaining bytes")
+			}
+			metadata := append([]byte(nil), raw[cursor:cursor+int(metadataBytes)]...)
+			cursor += int(metadataBytes)
+			switch kind {
+			case abi.ActionReadPayload:
+				if err := zeroLocalHandle(metadata, abi.ActionReadPayloadBufferSlot,
+					abi.ActionReadPayloadBufferGeneration); err != nil {
+					return nil, err
+				}
+			case abi.ActionDeliver:
+				if err := zeroLocalHandle(metadata, abi.ActionDeliverBufferSlot,
+					abi.ActionDeliverBufferGeneration); err != nil {
+					return nil, err
+				}
+			case abi.ActionReleaseBuffer:
+				if err := zeroLocalHandle(metadata, abi.ActionReleaseBufferBufferSlot,
+					abi.ActionReleaseBufferBufferGeneration); err != nil {
+					return nil, err
+				}
+			case abi.ActionWriteDataFrame:
+				if err := zeroLocalHandle(metadata, abi.ActionWriteDataFrameBufferSlot,
+					abi.ActionWriteDataFrameBufferGeneration); err != nil {
+					return nil, err
+				}
+			}
+			canonical = append(canonical, record...)
+			canonical = append(canonical, metadata...)
+		}
+	}
+	return canonical, nil
+}
+
+func zeroLocalHandle(metadata []byte, slotOffset, generationOffset int) error {
+	if slotOffset < 0 || generationOffset < 0 || slotOffset+4 > len(metadata) || generationOffset+4 > len(metadata) {
+		return fmt.Errorf("action metadata is too short for local handle normalization")
+	}
+	clear(metadata[slotOffset : slotOffset+4])
+	clear(metadata[generationOffset : generationOffset+4])
+	return nil
+}
+
+func exchange(input io.Writer, output io.Reader, test scenario, trace *replayTrace) error {
 	if test.fanout != "" {
 		return exchangeOutboundFanout(input, output, test.fanout)
 	}
@@ -575,7 +696,7 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		if dataChannel == 0 {
 			dataChannel = localChannel
 		}
-		if err := exchangeData(input, output, dataOp, dataChannel, *test.data); err != nil {
+		if err := exchangeData(input, output, dataOp, dataChannel, *test.data, trace); err != nil {
 			return err
 		}
 		if test.data.rejectChannel != 0 {
@@ -3273,7 +3394,8 @@ func creditWire(channel, payloadBytes uint32) ([]byte, error) {
 	return (wire.Frame{Type: wire.Credit, Channel: channel, Body: body}).AppendTo(nil)
 }
 
-func exchangeData(input io.Writer, output io.Reader, header, channel uint32, test dataScenario) error {
+func exchangeData(input io.Writer, output io.Reader, header, channel uint32, test dataScenario,
+	trace *replayTrace) error {
 	body := binary.BigEndian.AppendUint16(nil, uint16(len(test.lengths)))
 	body = binary.BigEndian.AppendUint16(body, 0)
 	for _, length := range test.lengths {
@@ -3423,6 +3545,9 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	if !ok || string(host) != test.payload {
 		return fmt.Errorf("application buffer expired before release")
 	}
+	if trace != nil {
+		trace.Delivery = append([]byte(nil), host...)
+	}
 	if err := writeEvent(input, abi.EventDeliveryReleased, delivery, nil, scenario{}); err != nil {
 		return err
 	}
@@ -3433,7 +3558,7 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 			mode = "exact"
 		}
 		nextHeader, err = releaseBufferCredit(output, input, &ledger, handle, mode, channel,
-			sumLengths(test.lengths))
+			sumLengths(test.lengths), trace)
 	} else {
 		nextHeader, err = releaseBuffer(output, &ledger, handle, test.lossAfter)
 	}
@@ -4499,7 +4624,7 @@ func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Hand
 }
 
 func releaseBufferCredit(output io.Reader, input io.Writer, ledger *buffer.Ledger, expected buffer.Handle,
-	mode string, channel, payloadBytes uint32) (uint32, error) {
+	mode string, channel, payloadBytes uint32, trace *replayTrace) (uint32, error) {
 	if err := expectStatus(output, 3); err != nil {
 		return 0, err
 	}
@@ -4530,6 +4655,9 @@ func releaseBufferCredit(output io.Reader, input io.Writer, ledger *buffer.Ledge
 	operation, actualWire, err := readWriteFor(output, expectedWire, slot, generation)
 	if err != nil {
 		return 0, err
+	}
+	if trace != nil {
+		trace.Credit = append([]byte(nil), actualWire...)
 	}
 	frame, err := wire.ReadFrame(bytes.NewReader(actualWire))
 	if err != nil || frame.Type != wire.Credit || frame.Flags != 0 || frame.Channel != channel ||

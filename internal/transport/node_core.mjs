@@ -388,12 +388,24 @@ for (const [id, offset, capacity] of [
   }
 }
 const server = await import('node:net').then(({ createServer }) => createServer());
-server.listen(0, '127.0.0.1');
-await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
-const address = server.address();
-process.stdout.write(`${JSON.stringify({ host: address.address, port: address.port })}\n`);
-const socket = await new Promise((resolve, reject) => { server.once('connection', resolve); server.once('error', reject); });
-server.close();
+let socket;
+if (process.argv[3] === '--connect') {
+  const host = process.argv[4];
+  const port = Number(process.argv[5]);
+  if (host !== '127.0.0.1' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('invalid bounded loopback target');
+  }
+  const { createConnection } = await import('node:net');
+  socket = createConnection({ host, port });
+  await new Promise((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject); });
+} else {
+  server.listen(0, '127.0.0.1');
+  await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+  const address = server.address();
+  process.stdout.write(`${JSON.stringify({ host: address.address, port: address.port })}\n`);
+  socket = await new Promise((resolve, reject) => { server.once('connection', resolve); server.once('error', reject); });
+  server.close();
+}
 socket.setNoDelay(true);
 const host = new CoreHost(exports, socket);
 host.init();

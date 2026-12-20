@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+
+project=$(realpath -e -- "${1:?source repository required}")
+scratch=$(realpath -e -- "${2:?scratch directory required}")
+
+python3 -B "$project/abi/generate.py" --out "$scratch"
+cc -std=c11 -Wall -Wextra -Werror -pedantic -I "$scratch/core" \
+  "$project/core/reference.c" "$project/abi/testdata/replay.c" -o "$scratch/native-replay"
+cp "$project/go.mod" "$scratch/go.mod"
+mkdir -p "$scratch/internal/wire" "$scratch/internal/buffer"
+cp "$project/internal/wire/frame.go" "$scratch/internal/wire/frame.go"
+cp "$project/internal/buffer/ledger.go" "$scratch/internal/buffer/ledger.go"
+cp "$project/abi/testdata/replay.go" "$scratch/replay.go"
+go -C "$scratch" run replay.go "$scratch/native-replay"

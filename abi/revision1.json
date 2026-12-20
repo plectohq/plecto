@@ -1,0 +1,400 @@
+{
+  "revision": 1,
+  "byte_order": "little",
+  "scalar_bytes": 4,
+  "wire_header_bytes": 12,
+  "max_connections": 64,
+  "batch_slots": 16,
+  "regions": [
+    {
+      "name": "config",
+      "id": 1,
+      "offset": 16,
+      "capacity": 9508
+    },
+    {
+      "name": "events",
+      "id": 2,
+      "offset": 9528,
+      "capacity": 512
+    },
+    {
+      "name": "input_metadata",
+      "id": 3,
+      "offset": 10040,
+      "capacity": 288
+    },
+    {
+      "name": "actions",
+      "id": 4,
+      "offset": 10328,
+      "capacity": 2560
+    },
+    {
+      "name": "output_metadata",
+      "id": 5,
+      "offset": 12888,
+      "capacity": 24320
+    }
+  ],
+  "config_fields": ["connection_slots", "declaration_count", "negotiation_timeout_micros", "receive_payload_low", "receive_payload_high", "receive_slots_low", "receive_slots_high", "receive_metadata_low", "receive_metadata_high", "assembly_timeout_micros_low", "assembly_timeout_micros_high"],
+  "record_fields": ["kind", "flags", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+  "errors": [
+    {
+      "name": "state",
+      "value": -1
+    },
+    {
+      "name": "config",
+      "value": -2
+    },
+    {
+      "name": "batch",
+      "value": -3
+    }
+  ],
+  "events": [
+    {
+      "name": "attach",
+      "id": 1,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "A vacant slot or a settled slot with no held delivery; the new generation is strictly greater.",
+      "ownership": "On successful step, the binding owns the stream and the core records its generation.",
+      "error": "batch"
+    },
+    {
+      "name": "metadata_read",
+      "id": 2,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_encoding": "Exactly the bytes requested by the outstanding metadata read.",
+      "payload_fields": [],
+      "max_payload_bytes": 256,
+      "legal_state": "An outstanding metadata read matches the slot, generation, operation and size.",
+      "ownership": "The host lends the input bytes for this step. Completion retires the read operation.",
+      "error": "batch for malformed ABI records; abort_stream for malformed wire metadata."
+    },
+    {
+      "name": "write_complete",
+      "id": 3,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["written_bytes"],
+      "legal_state": "The write operation matches slot and generation and reports positive progress within the remaining frame.",
+      "ownership": "The host settles the previously borrowed write. A new write resumes a partial frame. For a CREDIT write, the host submits its final completion before any held read-header completion that could consume that CREDIT.",
+      "error": "batch"
+    },
+    {
+      "name": "payload_complete",
+      "id": 4,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["buffer_capacity_bytes", "buffer_slot", "buffer_generation", "buffer_offset", "written_bytes"],
+      "max_payload_bytes": 20,
+      "legal_state": "A live fragment read matches its operation, generation-checked buffer, capacity, offset and exact byte count.",
+      "ownership": "Intermediate completions keep the buffer host-owned and pinned. Only a final LAST completion transfers the buffer to delivery. On abort or timeout, the host settles I/O before freeing each incomplete buffer exactly once; delivered buffers remain application-owned.",
+      "error": "batch"
+    },
+    {
+      "name": "transport_closed",
+      "id": 5,
+      "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["reason"],
+      "legal_state": "The host has settled all outstanding I/O on the named generation and reports one transport reason: EOF, truncated, read error, write error, or canceled. Protocol and timeout are core-reported close results, not transport_closed inputs.",
+      "ownership": "The host reports closure only after settling reads and timer callbacks. It frees each incomplete buffer exactly once and leaves delivered buffers application-owned.",
+      "error": "batch"
+    },
+    {
+      "name": "delivery_released",
+      "id": 6,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The specified generation still holds the delivery, including after peer loss.",
+      "ownership": "The host performs exactly one release when the core emits release_buffer.",
+      "error": "batch"
+    },
+    {
+      "name": "negotiation_expired",
+      "id": 7,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The host timer reached the published monotonic deadline for a live negotiation.",
+      "ownership": "Expiry requests abort. The host must still confirm termination of stream operations.",
+      "error": "Early expiry is a batch error. Expiry after readiness, abort or retirement is ignored."
+    },
+    {
+      "name": "assembly_expired",
+      "id": 8,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id"],
+      "payload_fields": [],
+      "legal_state": "The fixed deadline token, generation and local channel identify a live incomplete message whose absolute deadline has elapsed.",
+      "ownership": "Expiry requests stream abort. The host settles outstanding I/O before releasing incomplete buffers; stale tokens are ignored.",
+      "error": "An early expiry for the current token is a batch error."
+    },
+    {
+      "name": "submit_send",
+      "id": 9,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+            "payload_fields": [
+        "buffer_slot", "buffer_generation", "buffer_offset", "payload_bytes", "part_count",
+        "part_length_0", "part_length_1", "part_length_2", "part_length_3", "part_length_4",
+        "part_length_5", "part_length_6", "part_length_7", "part_length_8", "part_length_9",
+        "part_length_10", "part_length_11", "part_length_12", "part_length_13", "part_length_14",
+        "part_length_15", "part_length_16", "part_length_17", "part_length_18", "part_length_19",
+        "part_length_20", "part_length_21", "part_length_22", "part_length_23", "part_length_24",
+        "part_length_25", "part_length_26", "part_length_27", "part_length_28", "part_length_29",
+        "part_length_30", "part_length_31", "part_length_32", "part_length_33", "part_length_34",
+        "part_length_35", "part_length_36", "part_length_37", "part_length_38", "part_length_39",
+        "part_length_40", "part_length_41", "part_length_42", "part_length_43", "part_length_44",
+        "part_length_45", "part_length_46", "part_length_47", "part_length_48", "part_length_49",
+        "part_length_50", "part_length_51", "part_length_52", "part_length_53", "part_length_54",
+        "part_length_55", "part_length_56", "part_length_57", "part_length_58", "part_length_59",
+        "part_length_60", "part_length_61", "part_length_62", "part_length_63"
+      ],
+      "max_payload_bytes": 276,
+      "legal_state": "The host has validated a live packed buffer generation and range against its capacity. The part count is 1–64, the checked part-length sum equals payload_bytes, and all message, frame, byte-credit and slot-credit limits fit before reservation. The connection is ready, its two-message per-peer outbound queue has room, and the local channel maps to a remote declaration.",
+      "ownership": "Rejection retains caller ownership. Acceptance transfers one host reference for the exact buffer generation and range until send_local_done and release_buffer.",
+      "error": "Malformed ABI records are batch errors; protocol or credit violations abort the connection."
+    },
+    {
+      "name": "send_write_started",
+      "id": 10,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The current write_data_frame action has been consumed and copied. The host's serialized connection owner is about to start that frame.",
+      "ownership": "For each emitted DATA frame, the owner starts stream I/O after this zero-action acknowledgement and before processing queued read completions. No frame bytes are written before its acknowledgement.",
+      "error": "An invalid or duplicate start is a batch error."
+    }
+  ],
+  "actions": [
+    {
+      "name": "read_header",
+      "id": 1,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["wanted_bytes"],
+      "legal_state": "A common frame header read is outstanding on the connection.",
+      "ownership": "The binding owns stream I/O. The action and its metadata are borrowed until the next step.",
+      "error": "A later transport event reports I/O failure."
+    },
+    {
+      "name": "read_hello",
+      "id": 2,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["wanted_bytes"],
+      "legal_state": "After validating a HELLO common header, with one HELLO body read outstanding.",
+      "ownership": "The host borrows the action and metadata until the next step and owns stream I/O.",
+      "error": "A later transport event reports I/O failure."
+    },
+    {
+      "name": "abort_stream",
+      "id": 3,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "Frame metadata failed validation, a message deadline expired, or another protocol error retired the stream.",
+      "ownership": "The host cancels all assembly timers for the generation, settles outstanding I/O, and frees each incomplete buffer exactly once before reporting closure. Delivered buffers remain application-owned.",
+      "error": "Transport teardown does not revive the failed generation."
+    },
+    {
+      "name": "read_declaration",
+      "id": 4,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["wanted_bytes"],
+      "legal_state": "After a valid DECLARE header, with one declaration body read outstanding.",
+      "ownership": "The host borrows the action and metadata until the next step and owns stream I/O.",
+      "error": "A later transport event reports I/O failure."
+    },
+    {
+      "name": "remote_ready",
+      "id": 5,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The remote manifest is complete after receiving READY. Local negotiation is a separate transition.",
+      "ownership": "The core keeps the remote manifest for the connection.",
+      "error": "A failure in subsequent negotiation aborts the stream."
+    },
+    {
+      "name": "write_frame",
+      "id": 6,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": [],
+      "max_payload_bytes": 152,
+      "payload_encoding": "Wire bytes for the remaining part of one ordered negotiation frame.",
+      "legal_state": "Exactly one local negotiation or CREDIT write is outstanding for this slot.",
+      "ownership": "The host writes the borrowed span in stream order before the next call. It may keep the single outstanding 12-byte read header active during CREDIT output, but must hold its completion until all queued CREDIT frames finish. It submits final CREDIT write completion before the held header, and discards a held header after settled write failure or close.",
+      "error": "A transport failure aborts the stream."
+    },
+    {
+      "name": "peer_ready",
+      "id": 7,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "Local READY is issued and remote READY has been received.",
+      "ownership": "The core retains the negotiated manifests and reports this transition once.",
+      "error": "A subsequent failure ends readiness."
+    },
+    {
+      "name": "read_data_metadata",
+      "id": 8,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["wanted_bytes"],
+      "legal_state": "A validated DATA header or FIRST prefix has more metadata, or a validated CREDIT header has its fixed eight-byte body.",
+      "ownership": "The host copies the requested metadata into the input region only.",
+      "error": "A transport failure aborts the stream."
+    },
+    {
+      "name": "read_payload",
+      "id": 9,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["buffer_capacity_bytes", "buffer_slot", "buffer_generation", "buffer_offset", "wanted_bytes"],
+      "max_payload_bytes": 20,
+      "legal_state": "The frame size is at most 16 KiB, the message is at most 16 MiB, and channel plus aggregate receive reservations permit this fragment. The aggregate reservation is the configured receive_payload budget applied to declared channel windows.",
+      "ownership": "FIRST uses buffer_slot UINT32_MAX and generation 0 to request one bounded allocation. Continuations use the returned stable handle and exact offset. The host pins the buffer until final LAST delivery or settled abort. Zero-byte FIRST|LAST reserves an empty buffer slot without a stream read.",
+      "error": "A transport failure aborts the stream."
+    },
+    {
+      "name": "deliver",
+      "id": 10,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["buffer_slot", "buffer_generation", "payload_bytes", "part_count"],
+      "max_payload_bytes": 272,
+      "payload_encoding": "Four fixed words followed by one u32 length per part.",
+      "legal_state": "A complete multipart message has a live host buffer and a retained delivery operation.",
+      "ownership": "The application may read the host buffer until it releases the delivery.",
+      "error": "An invalid delivery release ends the ABI instance."
+    },
+    {
+      "name": "release_buffer",
+      "id": 11,
+      "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["buffer_slot", "buffer_generation"],
+      "legal_state": "The delivery operation was consumed, or send_local_done was emitted for an accepted outbound buffer.",
+      "ownership": "The host must release the exact buffer generation. For outbound sends it releases only after send_local_done and settled local I/O.",
+      "error": "The host treats an invalid buffer handle as a binding error."
+    },
+    {
+      "name": "peer_closed",
+      "id": 12,
+      "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["reason"],
+      "legal_state": "The transport has confirmed that operations on the generation are settled.",
+      "ownership": "Application-held deliveries remain valid.",
+      "error": "No new reads or writes may be issued for the generation."
+    },
+    {
+      "name": "negotiation_deadline",
+      "id": 13,
+      "record_fields": ["kind", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["micros_low", "micros_high"],
+      "legal_state": "An attached connection is negotiating. Ready, abort and closed retire this timer.",
+      "ownership": "The host schedules a callback bound to the slot and generation.",
+      "error": "A later expiry or stream event ends negotiation."
+    },
+    {
+      "name": "attach_refused",
+      "id": 14,
+      "record_fields": ["kind", "connection_slot", "generation"],
+      "payload_fields": [],
+      "legal_state": "The proposed peer would exceed an aggregate receive budget. No negotiation I/O is issued.",
+      "ownership": "The host closes its unadmitted stream.",
+      "error": "The configured aggregate budget cannot reserve the advertised windows."
+    },
+    {
+      "name": "assembly_deadline",
+      "id": 15,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["micros_low", "micros_high"],
+      "legal_state": "The host schedules the fixed absolute deadline for one incomplete message on a local channel.",
+      "ownership": "The operation ID is the timer token. A zero deadline cancels that token. Fragments do not refresh the deadline; callbacks must match slot, generation, channel and token.",
+      "error": "Timeout aborts the connection and settles I/O before incomplete buffers are freed."
+    },
+    {
+      "name": "send_result",
+      "id": 16,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["result", "reason"],
+      "max_payload_bytes": 8,
+      "result_values": {"rejected": 0, "accepted": 1},
+      "reason_values": {
+        "none": 0,
+        "not_ready": 1,
+        "busy": 2,
+        "unmatched_channel": 3,
+        "message_limit": 4,
+        "frame_limit": 5,
+        "credit": 6
+      },
+      "legal_state": "One result is emitted for each submit_send event.",
+      "ownership": "Accepted transfers the buffer reference; rejected leaves it with the caller. This action reports admission only, not remote delivery.",
+      "error": "No transport write is issued for a rejected submission."
+    },
+    {
+      "name": "write_data_frame",
+      "id": 17,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "local_channel_id", "metadata_offset", "metadata_bytes"],
+            "payload_fields": [
+        "wire_prefix_word_0", "wire_prefix_word_1", "wire_prefix_word_2", "wire_prefix_word_3", "wire_prefix_word_4",
+        "wire_prefix_word_5", "wire_prefix_word_6", "wire_prefix_word_7", "wire_prefix_word_8", "wire_prefix_word_9",
+        "wire_prefix_word_10", "wire_prefix_word_11", "wire_prefix_word_12", "wire_prefix_word_13", "wire_prefix_word_14",
+        "wire_prefix_word_15", "wire_prefix_word_16", "wire_prefix_word_17", "wire_prefix_word_18", "wire_prefix_word_19",
+        "wire_prefix_word_20", "wire_prefix_word_21", "wire_prefix_word_22", "wire_prefix_word_23", "wire_prefix_word_24",
+        "wire_prefix_word_25", "wire_prefix_word_26", "wire_prefix_word_27", "wire_prefix_word_28", "wire_prefix_word_29",
+        "wire_prefix_word_30", "wire_prefix_word_31", "wire_prefix_word_32", "wire_prefix_word_33", "wire_prefix_word_34",
+        "wire_prefix_word_35", "wire_prefix_word_36", "wire_prefix_word_37", "wire_prefix_word_38", "wire_prefix_word_39",
+        "wire_prefix_word_40", "wire_prefix_word_41", "wire_prefix_word_42", "wire_prefix_word_43", "wire_prefix_word_44",
+        "wire_prefix_word_45", "wire_prefix_word_46", "wire_prefix_word_47", "wire_prefix_word_48", "wire_prefix_word_49",
+        "wire_prefix_word_50", "wire_prefix_word_51", "wire_prefix_word_52", "wire_prefix_word_53", "wire_prefix_word_54",
+        "wire_prefix_word_55", "wire_prefix_word_56", "wire_prefix_word_57", "wire_prefix_word_58", "wire_prefix_word_59",
+        "wire_prefix_word_60", "wire_prefix_word_61", "wire_prefix_word_62", "wire_prefix_word_63", "wire_prefix_word_64",
+        "wire_prefix_word_65", "wire_prefix_word_66", "wire_prefix_word_67", "buffer_slot", "buffer_generation",
+        "buffer_offset", "payload_bytes", "frame_offset", "send_operation_id"
+      ],
+      "max_payload_bytes": 296,
+      "payload_encoding": "The first 272 bytes hold the big-endian DATA frame prefix, zero-padded after its actual header and FIRST part table. The final six little-endian u32 words describe this frame's exact pinned buffer slice, its whole-frame cursor and accepted send operation. The host derives the prefix length from the wire header and FIRST table, then writes its remaining suffix and this frame's payload slice.",
+      "legal_state": "One accepted, started DATA frame is being written in order. FIRST carries the complete part length table; continuations carry only payload bytes; LAST completes the message.",
+      "ownership": "The host keeps the accepted buffer pinned until local settlement. Each write completion reports positive bytes for this operation; a partial completion receives a new operation and exact whole-frame cursor.",
+      "error": "Write failure aborts the generation; release waits for settled I/O."
+    },
+    {
+      "name": "send_local_done",
+      "id": 18,
+      "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
+      "payload_fields": ["result"],
+      "max_payload_bytes": 4,
+      "result_values": {"written_locally": 1, "failed_after_settlement": 2},
+      "legal_state": "The accepted message has either completed its whole local frame write or its generation has settled after failure/close.",
+      "ownership": "This is local write settlement only; it does not confirm remote receipt or delivery. It is followed by exactly one release_buffer action for the accepted handle.",
+      "error": "An accepted handle is never released before transport settlement."
+    }
+  ],
+  "actions_per_event": 5,
+  "config_declaration_fields": ["channel", "window_bytes", "window_messages", "message_bytes", "name_bytes"],
+  "action_metadata_stride": 304,
+  "close_reasons": [
+    {
+      "name": "eof",
+      "value": 1
+    },
+    {
+      "name": "truncated",
+      "value": 2
+    },
+    {
+      "name": "read_error",
+      "value": 3
+    },
+    {
+      "name": "write_error",
+      "value": 4
+    },
+    {
+      "name": "canceled",
+      "value": 5
+    },
+    {
+      "name": "protocol",
+      "value": 6
+    },
+    {
+      "name": "timeout",
+      "value": 7
+    }
+  ]
+}

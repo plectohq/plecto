@@ -33,7 +33,7 @@ struct assembly {
     uint8_t delivered;
 };
 
-enum write_phase { WRITE_HELLO, WRITE_DECLARE, WRITE_READY, WRITE_DONE };
+enum write_phase { WRITE_HELLO, WRITE_DECLARE, WRITE_READY, WRITE_CREDIT, WRITE_DONE };
 
 struct connection {
     uint32_t generation;
@@ -48,6 +48,13 @@ struct connection {
     uint32_t write_offset;
     enum write_phase write_phase;
     uint8_t write_bytes[PLECTO_ABI_ACTION_WRITE_FRAME_MAX_PAYLOAD_BYTES];
+    uint64_t credit_pending_bytes[MAX_CHANNELS];
+    uint64_t credit_pending_slots[MAX_CHANNELS];
+    uint64_t receive_spent_bytes[MAX_CHANNELS];
+    uint64_t receive_spent_slots[MAX_CHANNELS];
+    uint32_t write_credit_channel;
+    uint32_t write_credit_bytes;
+    uint32_t write_credit_slots;
     uint8_t remote_ids[MAX_CHANNELS];
     uint32_t data_channel;
     uint32_t data_body;
@@ -92,6 +99,9 @@ static uint32_t negotiation_timeout;
 static uint64_t assembly_timeout;
 static uint64_t previous_time;
 static enum { NEW, ACTIVE, FAILED } state;
+
+static void abort_stream(uint32_t slot, uint32_t reason);
+static void start_credit_write(uint32_t slot);
 
 static uint32_t read_u32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -585,6 +595,40 @@ static void emit_write(uint32_t slot) {
          conn->write_size - conn->write_offset);
 }
 
+static void start_credit_write(uint32_t slot) {
+    struct connection *conn = &connections[slot];
+    if (conn->phase == CLOSED || conn->phase == ABORTED || conn->write_phase != WRITE_DONE ||
+        conn->write_operation != 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
+        uint64_t bytes = conn->credit_pending_bytes[i];
+        uint64_t slots = conn->credit_pending_slots[i];
+        if (bytes == 0 && slots == 0) {
+            continue;
+        }
+        const struct declaration *channel = &local_manifest[i];
+        if (channel->name_size == 0 || bytes > UINT32_MAX || slots > UINT32_MAX || slots == 0 ||
+            bytes > conn->receive_spent_bytes[i] || slots > conn->receive_spent_slots[i] ||
+            conn->receive_spent_bytes[i] > channel->window_bytes ||
+            conn->receive_spent_slots[i] > channel->window_messages) {
+            abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
+            return;
+        }
+        conn->credit_pending_bytes[i] = 0;
+        conn->credit_pending_slots[i] = 0;
+        conn->write_credit_channel = i + 1;
+        conn->write_credit_bytes = (uint32_t)bytes;
+        conn->write_credit_slots = (uint32_t)slots;
+        conn->write_phase = WRITE_CREDIT;
+        build_write(conn, 0x504d0500, i + 1, 8);
+        write_be32(conn->write_bytes + PLECTO_ABI_WIRE_HEADER_BYTES, (uint32_t)bytes);
+        write_be32(conn->write_bytes + PLECTO_ABI_WIRE_HEADER_BYTES + 4, (uint32_t)slots);
+        emit_write(slot);
+        return;
+    }
+}
+
 static void next_declaration(uint32_t slot) {
     struct connection *conn = &connections[slot];
     while (conn->write_channel < MAX_CHANNELS) {
@@ -621,6 +665,21 @@ static void complete_write(uint32_t slot, const uint8_t *payload) {
         emit_write(slot);
     } else if (conn->write_phase == WRITE_READY) {
         conn->write_phase = WRITE_DONE;
+        start_credit_write(slot);
+    } else if (conn->write_phase == WRITE_CREDIT) {
+        uint32_t index = conn->write_credit_channel - 1;
+        if (index >= MAX_CHANNELS || conn->receive_spent_bytes[index] < conn->write_credit_bytes ||
+            conn->receive_spent_slots[index] < conn->write_credit_slots) {
+            abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
+            return;
+        }
+        conn->receive_spent_bytes[index] -= conn->write_credit_bytes;
+        conn->receive_spent_slots[index] -= conn->write_credit_slots;
+        conn->write_credit_channel = 0;
+        conn->write_credit_bytes = 0;
+        conn->write_credit_slots = 0;
+        conn->write_phase = WRITE_DONE;
+        start_credit_write(slot);
     } else {
         next_declaration(slot);
     }
@@ -761,8 +820,11 @@ static int data_lengths(uint32_t slot, const uint8_t *table) {
         uint32_t table_bytes = 4 * conn->part_count;
         conn->frame_payload_bytes = conn->data_body - 4 - table_bytes;
         uint64_t active_after = conn->assembly_reserved_bytes + total;
+        uint64_t spent_after = conn->receive_spent_bytes[conn->data_channel - 1] + total;
+        uint64_t slots_after = conn->receive_spent_slots[conn->data_channel - 1] + 1;
         if (total > channel->message_bytes || total > MAX_ASSEMBLY_BYTES ||
             active_after > peer_receive.payload ||
+            spent_after > channel->window_bytes || slots_after > channel->window_messages ||
             conn->data_started_at > UINT64_MAX - assembly_timeout ||
             (uint64_t)conn->frame_payload_bytes > total ||
             ((conn->data_flags & 2u) != 0 && conn->frame_payload_bytes != total) ||
@@ -771,6 +833,8 @@ static int data_lengths(uint32_t slot, const uint8_t *table) {
             (total == 0 && (conn->data_flags != 3u || conn->frame_payload_bytes != 0))) {
             return 0;
         }
+        conn->receive_spent_bytes[conn->data_channel - 1] = spent_after;
+        conn->receive_spent_slots[conn->data_channel - 1] = slots_after;
         assembly->total_bytes = (uint32_t)total;
     } else {
         uint64_t next = (uint64_t)assembly->received_bytes + conn->frame_payload_bytes;
@@ -896,6 +960,26 @@ static void release_delivery(uint32_t slot) {
     conn->buffer_generation = 0;
     struct assembly *assembly = &conn->assemblies[conn->data_channel - 1];
     if (assembly->delivered) {
+        if (conn->phase != CLOSED && conn->phase != ABORTED) {
+            uint32_t index = conn->data_channel - 1;
+            uint64_t bytes = assembly->total_bytes;
+            uint64_t in_flight_bytes = conn->write_phase == WRITE_CREDIT && conn->write_credit_channel == index + 1
+                                           ? conn->write_credit_bytes
+                                           : 0;
+            uint64_t in_flight_slots = conn->write_phase == WRITE_CREDIT && conn->write_credit_channel == index + 1
+                                           ? conn->write_credit_slots
+                                           : 0;
+            uint64_t queued_bytes = conn->credit_pending_bytes[index] + bytes + in_flight_bytes;
+            uint64_t queued_slots = conn->credit_pending_slots[index] + 1 + in_flight_slots;
+            if (queued_bytes > conn->receive_spent_bytes[index] || queued_slots > conn->receive_spent_slots[index] ||
+                queued_bytes > local_manifest[index].window_bytes ||
+                queued_slots > local_manifest[index].window_messages) {
+                abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
+            } else {
+                conn->credit_pending_bytes[index] += bytes;
+                conn->credit_pending_slots[index]++;
+            }
+        }
         conn->assembly_reserved_bytes -= assembly->total_bytes;
         assembly->delivered = 0;
         assembly->total_bytes = 0;
@@ -908,8 +992,13 @@ static void release_delivery(uint32_t slot) {
     release_receive(conn);
     emit(PLECTO_ABI_ACTION_RELEASE_BUFFER, slot, 0, 0, metadata, sizeof(metadata));
     if (conn->phase != CLOSED) {
-        conn->phase = DATA_HEADER;
-        emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
+        if (conn->phase != ABORTED) {
+            start_credit_write(slot);
+            if (conn->phase != ABORTED) {
+                conn->phase = DATA_HEADER;
+                emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
+            }
+        }
     }
 }
 
@@ -924,6 +1013,15 @@ static void transport_closed(uint32_t slot, uint32_t reason) {
     conn->write_operation = 0;
     conn->payload_operation = 0;
     conn->phase = CLOSED;
+    conn->write_credit_channel = 0;
+    conn->write_credit_bytes = 0;
+    conn->write_credit_slots = 0;
+    for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
+        conn->credit_pending_bytes[i] = 0;
+        conn->credit_pending_slots[i] = 0;
+        conn->receive_spent_bytes[i] = 0;
+        conn->receive_spent_slots[i] = 0;
+    }
     conn->negotiation_deadline = 0;
     for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
         struct assembly *assembly = &conn->assemblies[i];
@@ -956,9 +1054,16 @@ static void attach(uint32_t slot, uint32_t generation) {
     conn->phase = HELLO_HEADER;
     conn->write_phase = WRITE_HELLO;
     conn->write_channel = 0;
+    conn->write_credit_channel = 0;
+    conn->write_credit_bytes = 0;
+    conn->write_credit_slots = 0;
     for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
         conn->manifest[i].name_size = 0;
         conn->remote_ids[i] = 0;
+        conn->credit_pending_bytes[i] = 0;
+        conn->credit_pending_slots[i] = 0;
+        conn->receive_spent_bytes[i] = 0;
+        conn->receive_spent_slots[i] = 0;
     }
 
     emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);

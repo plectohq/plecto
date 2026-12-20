@@ -80,7 +80,7 @@
       "record_fields": ["kind", "operation_id", "connection_slot", "generation", "metadata_offset", "metadata_bytes"],
       "payload_fields": ["written_bytes"],
       "legal_state": "The write operation matches slot and generation and reports positive progress within the remaining frame.",
-      "ownership": "The host settles the previously borrowed write. A new write resumes a partial frame.",
+      "ownership": "The host settles the previously borrowed write. A new write resumes a partial frame. For a CREDIT write, the host submits its final completion before any held read-header completion that could consume that CREDIT.",
       "error": "batch"
     },
     {
@@ -183,8 +183,8 @@
       "payload_fields": [],
       "max_payload_bytes": 152,
       "payload_encoding": "Wire bytes for the remaining part of one ordered negotiation frame.",
-      "legal_state": "Exactly one local negotiation write is outstanding for this slot.",
-      "ownership": "The host copies or writes the borrowed span before the next call.",
+      "legal_state": "Exactly one local negotiation or CREDIT write is outstanding for this slot.",
+      "ownership": "The host writes the borrowed span in stream order before the next call. It may keep the single outstanding 12-byte read header active during CREDIT output, but must hold its completion until all queued CREDIT frames finish. It submits final CREDIT write completion before the held header, and discards a held header after settled write failure or close.",
       "error": "A transport failure aborts the stream."
     },
     {

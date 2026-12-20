@@ -71,3 +71,13 @@ Each limit uses low and high words. Before ATTACH can emit negotiation I/O, the 
 advertised byte and slot windows for that peer and one bounded metadata descriptor per advertised slot.
 A peer that would exceed any limit gets an attach-refused action. The core returns a peer's reservation
 after confirmed closure and any application-held delivery release.
+
+After readiness, releasing a delivery also queues one CREDIT delta on the receiver's local channel ID. The
+delta returns the exact payload bytes and one slot, including a zero-byte message. The core serializes CREDIT
+frames through the same single ordered writer used for negotiation and resumes partial writes by suffix.
+Unreturned bytes and slots stay within the local channel windows. A credit returns to the receive budget only
+after the complete CREDIT frame write is reported. The host may keep the one requested 12-byte header read
+active during CREDIT output, but must hold that completion until every queued CREDIT frame finishes. It submits
+the final write completion before the held header, or discards the header after settled write failure or close.
+This ordering prevents a peer from using CREDIT before the core accounts for it. The core does not process
+inbound CREDIT or send DATA in this slice.

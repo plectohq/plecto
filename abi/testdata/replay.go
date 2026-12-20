@@ -101,6 +101,29 @@ func main() {
 			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi", lossAfter: true, budget: "metadata"}},
 		{name: "valid HELLO, DECLARE, READY and multipart DATA", manifest: []wire.Frame{control, ready},
 			data: &dataScenario{lengths: []uint32{2, 0}, payload: "hi"}},
+		{name: "delivery release returns exact CREDIT on receiver-local channel ID",
+			manifest:      []wire.Frame{declaration(3, "preview", 1024, 4, 512), ready},
+			localManifest: []wire.Frame{declaration(11, "preview", 1024, 4, 512)},
+			data:          &dataScenario{lengths: []uint32{2}, payload: "hi", channel: 11, creditCase: "exact"}},
+		{name: "zero-byte delivery returns one CREDIT slot and zero bytes", manifest: []wire.Frame{control, ready},
+			data: &dataScenario{lengths: []uint32{0}, creditCase: "exact"}},
+		{name: "CREDIT write resumes its exact partial suffix before the held header",
+			manifest: []wire.Frame{control, ready}, data: &dataScenario{lengths: []uint32{2}, payload: "hi", creditCase: "partial"}},
+		{name: "ordered co-batch accepts DATA after final CREDIT write completion",
+			manifest:      []wire.Frame{declaration(3, "control", 2, 1, 2), ready},
+			localManifest: []wire.Frame{declaration(7, "control", 2, 1, 2)},
+			data:          &dataScenario{lengths: []uint32{2}, payload: "hi", creditCase: "ordered-batch"}},
+		{name: "header delivered before CREDIT completion cannot exceed spent window",
+			manifest:      []wire.Frame{declaration(3, "control", 2, 1, 2), ready},
+			localManifest: []wire.Frame{declaration(7, "control", 2, 1, 2)},
+			data:          &dataScenario{lengths: []uint32{2}, payload: "hi", creditCase: "header-before-credit"}},
+		{name: "close discards an in-flight CREDIT and held header",
+			manifest: []wire.Frame{control, ready}, data: &dataScenario{lengths: []uint32{2}, payload: "hi", creditCase: "close-inflight"}},
+		{name: "released CREDIT waits behind READY and flushes once", manifest: []wire.Frame{control, ready},
+			deferCredit: true, data: &dataScenario{lengths: []uint32{2}, payload: "hi", creditCase: "pending"}},
+		{name: "close discards pending CREDIT behind READY", manifest: []wire.Frame{control, ready},
+			deferCredit: true, closeDeferredCredit: true,
+			data: &dataScenario{lengths: []uint32{2}, payload: "hi", creditCase: "pending"}},
 		{name: "all-empty DATA", manifest: []wire.Frame{control, ready},
 			data: &dataScenario{lengths: []uint32{0, 0}}},
 		{name: "peer loss with application-held delivery", manifest: []wire.Frame{control, ready},
@@ -173,6 +196,8 @@ type scenario struct {
 	fragmentCase        string
 	receivePayloadLimit uint32
 	expectAttachRefused bool
+	deferCredit         bool
+	closeDeferredCredit bool
 }
 
 type dataScenario struct {
@@ -186,6 +211,7 @@ type dataScenario struct {
 	budget        string
 	channel       uint32
 	rejectChannel uint32
+	creditCase    string
 }
 
 func replay(nativeRunner string, test scenario) error {
@@ -398,6 +424,7 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return err
 	}
 	var readyOp uint32
+	readyWritten := false
 	if test.localFirst {
 		readyOp, _, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, false, false)
 		if err != nil {
@@ -441,12 +468,25 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 		return nil
 	}
 	if !test.localFirst {
-		readyOp, dataOp, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, true, test.shortReady)
+		if test.deferCredit {
+			readyOp, dataOp, err = issueReadyPending(input, output, localOp, uint32(len(localBytes)), localReady)
+		} else {
+			readyOp, dataOp, err = issueReady(input, output, localOp, uint32(len(localBytes)), localReady, true, test.shortReady)
+		}
 		if err != nil {
 			return err
 		}
 	}
-	if test.shortReady {
+	if test.data != nil && !test.deferCredit && !test.shortReady && readyOp != 0 {
+		if err := completeWrite(input, readyOp, uint32(len(localReady))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return err
+		}
+		readyWritten = true
+	}
+	if test.shortReady && !test.deferCredit {
 		return nil
 	}
 	if test.data != nil {
@@ -464,6 +504,33 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 			return nil
 		}
 	}
+	if test.deferCredit {
+		if test.closeDeferredCredit {
+			return closePeer(input, output)
+		}
+		if err := completeWrite(input, readyOp, uint32(len(localReady))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return err
+		}
+		creditBytes, err := creditWire(7, uint32(len(test.data.payload)))
+		if err != nil {
+			return err
+		}
+		creditOperation, _, err := readWriteFor(output, creditBytes, slot, generation)
+		if err != nil {
+			return err
+		}
+		if err := completeWrite(input, creditOperation, uint32(len(creditBytes))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return err
+		}
+		readyWritten = true
+		return closePeer(input, output)
+	}
 	if test.fragments {
 		return exchangeFragments(input, output, dataOp)
 	}
@@ -478,10 +545,13 @@ func exchange(input io.Writer, output io.Reader, test scenario) error {
 			return err
 		}
 	}
-	if err := completeWrite(input, readyOp, uint32(len(localReady))); err != nil {
-		return err
+	if !readyWritten {
+		if err := completeWrite(input, readyOp, uint32(len(localReady))); err != nil {
+			return err
+		}
+		return expectStatus(output, 0)
 	}
-	return expectStatus(output, 0)
+	return nil
 }
 
 func exchangeBatchedChannels(input io.Writer, output io.Reader) error {
@@ -906,6 +976,31 @@ func issueReady(input io.Writer, output io.Reader, operation, size uint32, ready
 	return readyOp, dataOp, nil
 }
 
+func issueReadyPending(input io.Writer, output io.Reader, operation, size uint32, ready []byte) (uint32, uint32, error) {
+	if err := completeWrite(input, operation, size); err != nil {
+		return 0, 0, err
+	}
+	if err := expectStatus(output, 3); err != nil {
+		return 0, 0, err
+	}
+	readyOperation, err := readWrite(output, ready)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := signal(output, abi.ActionPeerReady); err != nil {
+		return 0, 0, err
+	}
+	dataOperation, err := request(output, abi.ActionReadHeader, 12)
+	return readyOperation, dataOperation, err
+}
+
+func creditWire(channel, payloadBytes uint32) ([]byte, error) {
+	body := make([]byte, 8)
+	binary.BigEndian.PutUint32(body, payloadBytes)
+	binary.BigEndian.PutUint32(body[4:], 1)
+	return (wire.Frame{Type: wire.Credit, Channel: channel, Body: body}).AppendTo(nil)
+}
+
 func exchangeData(input io.Writer, output io.Reader, header, channel uint32, test dataScenario) error {
 	body := binary.BigEndian.AppendUint16(nil, uint16(len(test.lengths)))
 	body = binary.BigEndian.AppendUint16(body, 0)
@@ -1059,7 +1154,17 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	if err := writeEvent(input, abi.EventDeliveryReleased, delivery, nil, scenario{}); err != nil {
 		return err
 	}
-	nextHeader, err := releaseBuffer(output, &ledger, handle, test.lossAfter)
+	var nextHeader uint32
+	if !test.lossAfter && test.creditCase != "pending" {
+		mode := test.creditCase
+		if mode == "" {
+			mode = "exact"
+		}
+		nextHeader, err = releaseBufferCredit(output, input, &ledger, handle, mode, channel,
+			sumLengths(test.lengths))
+	} else {
+		nextHeader, err = releaseBuffer(output, &ledger, handle, test.lossAfter)
+	}
 	if err != nil {
 		return err
 	}
@@ -2115,6 +2220,149 @@ func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Hand
 		return request(output, abi.ActionReadHeader, 12)
 	}
 	return 0, nil
+}
+
+func releaseBufferCredit(output io.Reader, input io.Writer, ledger *buffer.Ledger, expected buffer.Handle,
+	mode string, channel, payloadBytes uint32) (uint32, error) {
+	if err := expectStatus(output, 3); err != nil {
+		return 0, err
+	}
+	var record [abi.RecordSize]byte
+	if _, err := io.ReadFull(output, record[:]); err != nil {
+		return 0, err
+	}
+	if binary.LittleEndian.Uint32(record[abi.RecordKind:]) != abi.ActionReleaseBuffer ||
+		binary.LittleEndian.Uint32(record[abi.RecordMetadataBytes:]) != abi.ActionReleaseBufferSize {
+		return 0, fmt.Errorf("unexpected CREDIT release action: %x", record)
+	}
+	var metadata [abi.ActionReleaseBufferSize]byte
+	if _, err := io.ReadFull(output, metadata[:]); err != nil {
+		return 0, err
+	}
+	handle := buffer.Handle{
+		Slot:       binary.LittleEndian.Uint32(metadata[abi.ActionReleaseBufferBufferSlot:]),
+		Generation: binary.LittleEndian.Uint32(metadata[abi.ActionReleaseBufferBufferGeneration:]),
+	}
+	if handle != expected || !ledger.Release(handle) {
+		return 0, fmt.Errorf("CREDIT release refers to the wrong buffer generation")
+	}
+
+	expectedWire, err := creditWire(channel, payloadBytes)
+	if err != nil {
+		return 0, err
+	}
+	operation, actualWire, err := readWriteFor(output, expectedWire, slot, generation)
+	if err != nil {
+		return 0, err
+	}
+	frame, err := wire.ReadFrame(bytes.NewReader(actualWire))
+	if err != nil || frame.Type != wire.Credit || frame.Flags != 0 || frame.Channel != channel ||
+		binary.BigEndian.Uint32(frame.Body) != payloadBytes || binary.BigEndian.Uint32(frame.Body[4:]) != 1 {
+		return 0, fmt.Errorf("decoded CREDIT frame did not preserve receiver ID and exact deltas: %v", err)
+	}
+	header, err := request(output, abi.ActionReadHeader, 12)
+	if err != nil {
+		return 0, err
+	}
+	if mode == "close-inflight" {
+		if err := closePeer(input, output); err != nil {
+			return 0, err
+		}
+		return header, nil
+	}
+	if mode == "ordered-batch" {
+		nextFrame, err := creditFollowupData(channel)
+		if err != nil {
+			return 0, err
+		}
+		writeRecord := eventRecord(abi.EventWriteComplete, operation, slot, generation, 4, scenario{})
+		binary.LittleEndian.PutUint32(writeRecord[abi.RecordMetadataOffset:], 0)
+		readRecord := eventRecord(abi.EventMetadataRead, header, slot, generation, 12, scenario{})
+		binary.LittleEndian.PutUint32(readRecord[abi.RecordMetadataOffset:], 4)
+		metadata := binary.LittleEndian.AppendUint32(nil, uint32(len(expectedWire)))
+		metadata = append(metadata, nextFrame[:12]...)
+		if err := writeBatch(input, 0, append(writeRecord[:], readRecord[:]...), metadata); err != nil {
+			return 0, err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return 0, err
+		}
+		if _, err := request(output, abi.ActionReadDataMetadata, 4); err != nil {
+			return 0, err
+		}
+		if err := closePeer(input, output); err != nil {
+			return 0, err
+		}
+		return header, nil
+	}
+	if mode == "header-before-credit" {
+		nextFrame, err := creditFollowupData(channel)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, header, nextFrame[:12], scenario{}); err != nil {
+			return 0, err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return 0, err
+		}
+		prefix, err := request(output, abi.ActionReadDataMetadata, 4)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, prefix, nextFrame[12:16], scenario{}); err != nil {
+			return 0, err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return 0, err
+		}
+		table, err := request(output, abi.ActionReadDataMetadata, 4)
+		if err != nil {
+			return 0, err
+		}
+		if err := writeEvent(input, abi.EventMetadataRead, table, nextFrame[16:20], scenario{}); err != nil {
+			return 0, err
+		}
+		if err := readSignal(output, abi.ActionAbortStream); err != nil {
+			return 0, err
+		}
+		if err := closePeerFor(input, output, slot, generation, abi.CloseCanceled, abi.CloseProtocol); err != nil {
+			return 0, err
+		}
+		return header, nil
+	}
+	if mode == "partial" {
+		const partial = 5
+		if err := completeWrite(input, operation, partial); err != nil {
+			return 0, err
+		}
+		if err := expectStatus(output, 1); err != nil {
+			return 0, err
+		}
+		resumed, suffix, err := readWriteFor(output, expectedWire[partial:], slot, generation)
+		if err != nil || resumed == operation || !bytes.Equal(suffix, expectedWire[partial:]) {
+			return 0, fmt.Errorf("partial CREDIT did not resume its exact suffix: %v", err)
+		}
+		if err := completeWrite(input, resumed, uint32(len(expectedWire)-partial)); err != nil {
+			return 0, err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return 0, err
+		}
+	} else if mode != "close-inflight" {
+		if err := completeWrite(input, operation, uint32(len(expectedWire))); err != nil {
+			return 0, err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return 0, err
+		}
+	}
+	return header, nil
+}
+
+func creditFollowupData(channel uint32) ([]byte, error) {
+	body := []byte{0, 1, 0, 0, 0, 0, 0, 2, 'o', 'k'}
+	return (wire.Frame{Type: wire.Data, Flags: wire.First | wire.Last, Channel: channel, Body: body}).AppendTo(nil)
 }
 
 func completeWrite(input io.Writer, operation, written uint32) error {

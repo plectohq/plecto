@@ -1,0 +1,316 @@
+import { readFile } from 'node:fs/promises';
+
+const progress = [];
+function trace(message) {
+  if (progress.length >= 64) return;
+  progress.push(message);
+  process.stderr.write(`${message}\n`);
+}
+process.on('uncaughtException', (error) => {
+  process.stderr.write(`${error.message}\n${progress.join('\n')}\n`);
+  process.exitCode = 1;
+});
+
+const A = {
+  config: 1, events: 2, input: 3, actions: 4, output: 5,
+  attach: 1, metadata: 2, writeComplete: 3, payloadComplete: 4,
+  transportClosed: 5, deliveryReleased: 6,
+  readHeader: 1, readHello: 2, abort: 3, readDeclaration: 4,
+  remoteReady: 5, writeFrame: 6, peerReady: 7, readDataMetadata: 8,
+  readPayload: 9, deliver: 10, releaseBuffer: 11, peerClosed: 12,
+  negotiationDeadline: 13, attachRefused: 14, assemblyDeadline: 15,
+  sendResult: 16, writeData: 17, sendLocalDone: 18,
+};
+const P = {
+  record: 32, configSize: 44, declarationSize: 20,
+  rKind: 0, rFlags: 4, rOp: 8, rSlot: 12, rGen: 16, rChannel: 20, rMetaOff: 24, rMetaLen: 28,
+  connSlot: 0, connGen: 1, receiveBufferSlot: 2, receiveBufferGen: 1,
+  firstBufferSlot: 0xffffffff, maxBufferSlots: 64,
+  hello: 2, credit: 5, data: 4, first: 1, last: 2,
+};
+
+class CoreHost {
+  constructor(exports, socket) {
+    this.core = exports;
+    this.memory = new DataView(exports.memory.buffer);
+    this.bytes = new Uint8Array(exports.memory.buffer);
+    this.socket = socket;
+    this.now = process.hrtime.bigint() / 1000n;
+    this.buffers = new Map();
+    this.frame = null;
+    this.dataFrames = [];
+    this.credits = [];
+    this.deliveries = [];
+    this.releases = 0;
+    this.ready = false;
+    this.closed = false;
+    this.rx = Buffer.alloc(0);
+    this.generations = new Uint32Array(64);
+    this.allocations = [];
+    this.releaseHandles = [];
+    this.pendingEvents = [];
+  }
+
+  region(id) { return this.core.region(id) >>> 0; }
+
+  init() {
+    const config = Buffer.alloc(P.configSize + P.declarationSize + 7);
+    config.writeUInt32LE(1, 0);
+    config.writeUInt32LE(1, 4);
+    config.writeUInt32LE(5_000_000, 8);
+    config.writeBigUInt64LE(1n << 20n, 12);
+    config.writeBigUInt64LE(8n, 20);
+    config.writeBigUInt64LE(4096n, 28);
+    config.writeBigUInt64LE(5_000_000n, 36);
+    const decl = P.configSize;
+    config.writeUInt32LE(3, decl);
+    config.writeUInt32LE(4, decl + 4);
+    config.writeUInt32LE(1, decl + 8);
+    config.writeUInt32LE(4, decl + 12);
+    config.writeUInt32LE(7, decl + 16);
+    config.write('control', decl + P.declarationSize, 'ascii');
+    this.bytes.set(config, this.region(A.config));
+    const status = this.core.init(config.length) | 0;
+    if (status !== 0) throw new Error(`core init returned ${status}`);
+  }
+
+  async step(events) {
+    if (!Array.isArray(events) || events.length < 1 || events.length > 16) throw new Error('invalid event batch size');
+    const records = Buffer.alloc(events.length * P.record);
+    const metadata = Buffer.concat(events.map((event) => event.meta ?? Buffer.alloc(0)));
+    if (metadata.length > 288) throw new Error('event metadata exceeds ABI input region');
+    let metaOffset = 0;
+    events.forEach((event, index) => {
+      const start = index * P.record;
+      records.writeUInt32LE(event.kind, start + P.rKind);
+      records.writeUInt32LE(event.op ?? 0, start + P.rOp);
+      records.writeUInt32LE(P.connSlot, start + P.rSlot);
+      records.writeUInt32LE(P.connGen, start + P.rGen);
+      records.writeUInt32LE(event.channel ?? 0, start + P.rChannel);
+      const bytes = event.meta?.length ?? 0;
+      if (bytes) {
+        records.writeUInt32LE(metaOffset, start + P.rMetaOff);
+        records.writeUInt32LE(bytes, start + P.rMetaLen);
+        metaOffset += bytes;
+      }
+    });
+    this.bytes.set(records, this.region(A.events));
+    this.bytes.set(metadata, this.region(A.input));
+    const elapsed = process.hrtime.bigint() / 1000n;
+    this.now = elapsed > this.now ? elapsed : this.now + 1n;
+    const count = this.core.step(events.length, metadata.length,
+      Number(this.now & 0xffffffffn), Number((this.now >> 32n) & 0xffffffffn)) | 0;
+    if (count < 0) throw new Error(`core step returned ${count}`);
+    if (count > events.length * 5 || this.core.pending() !== 0) throw new Error('core action batch is invalid or pending');
+    if (this.core.memory.buffer.byteLength !== 2_359_296) throw new Error('core memory size changed');
+    const actions = [];
+    for (let i = 0; i < count; i += 1) {
+      const start = this.region(A.actions) + i * P.record;
+      const record = Buffer.from(this.bytes.subarray(start, start + P.record));
+      const offset = record.readUInt32LE(P.rMetaOff);
+      const length = record.readUInt32LE(P.rMetaLen);
+      const outputStart = this.region(A.output);
+      if (offset > 24_320 || length > 24_320 - offset) throw new Error('action metadata exceeds ABI output region');
+      actions.push({
+        kind: record.readUInt32LE(P.rKind), op: record.readUInt32LE(P.rOp),
+        slot: record.readUInt32LE(P.rSlot), gen: record.readUInt32LE(P.rGen),
+        channel: record.readUInt32LE(P.rChannel), record,
+        meta: Buffer.from(this.bytes.subarray(outputStart + offset, outputStart + offset + length)),
+      });
+      trace(`step action kind=${record.readUInt32LE(P.rKind)} op=${record.readUInt32LE(P.rOp)} metadata=${length}`);
+    }
+    for (const action of actions) {
+      if (action.kind === A.writeFrame) await this.writeFrame(action);
+    }
+    for (const action of actions) {
+      if (action.kind !== A.writeFrame) await this.action(action);
+    }
+    while (this.pendingEvents.length) {
+      const event = this.pendingEvents.shift();
+      await this.step([event]);
+    }
+  }
+
+  async writeFrame(action) {
+    const frame = action.meta;
+    if (frame.length < 12) throw new Error('short core frame write');
+    if (frame[2] === P.credit) this.credits.push(Buffer.from(frame));
+    let chunkIndex = 0;
+    for (let offset = 0; offset < frame.length;) {
+      const limit = [1, 3, 5][chunkIndex % 3];
+      chunkIndex += 1;
+      const end = Math.min(offset + limit, frame.length);
+      await writeChunk(this.socket, frame.subarray(offset, end));
+      offset = end;
+    }
+    await this.step([{ kind: A.writeComplete, op: action.op, meta: u32(frame.length) }]);
+  }
+
+  async action(action) {
+    if ([A.readHeader, A.readHello, A.readDeclaration, A.readDataMetadata].includes(action.kind)) {
+      const wanted = action.meta.readUInt32LE(0);
+      let bytes;
+      trace(`read start kind=${action.kind} op=${action.op} requested=${wanted}`);
+      try { bytes = await this.readExact(wanted); }
+      catch (error) {
+        if (error.message === 'unexpected EOF') {
+          await this.step([{ kind: A.transportClosed, meta: u32(1) }]);
+          return;
+        }
+        throw error;
+      }
+      trace(`read complete kind=${action.kind} op=${action.op} bytes=${bytes.length}`);
+      if (action.kind === A.readHeader) {
+        if (wanted !== 12) throw new Error(`header request was ${wanted} bytes`);
+        this.frame = Buffer.from(bytes);
+      } else {
+        if (!this.frame) throw new Error('frame body arrived without a header');
+        this.frame = Buffer.concat([this.frame, bytes]);
+      }
+      await this.step([{ kind: A.metadata, op: action.op, meta: bytes }]);
+      return;
+    }
+    if (action.kind === A.readPayload) {
+      if (action.meta.length < 20) throw new Error('short payload read action metadata');
+      const capacity = action.meta.readUInt32LE(0);
+      let slot = action.meta.readUInt32LE(4);
+      let gen = action.meta.readUInt32LE(8);
+      const offset = action.meta.readUInt32LE(12);
+      const wanted = action.meta.readUInt32LE(16);
+      if (capacity > 16 * 1024 * 1024 || offset + wanted > capacity) throw new Error('invalid bounded payload buffer request');
+      const payload = await this.readExact(wanted);
+      const first = slot === P.firstBufferSlot && gen === 0;
+      if (first) ({ slot, gen } = this.allocateBuffer(capacity));
+      const key = `${slot}/${gen}`;
+      const item = this.buffers.get(key);
+      if (!item || item.length !== capacity) throw new Error('payload request names an unknown buffer');
+      payload.copy(item, offset);
+      this.frame = Buffer.concat([this.frame, payload]);
+      this.dataFrames.push(Buffer.from(this.frame));
+      this.frame = null;
+      const meta = Buffer.alloc(20);
+      meta.writeUInt32LE(capacity, 0); meta.writeUInt32LE(slot, 4); meta.writeUInt32LE(gen, 8);
+      meta.writeUInt32LE(offset, 12); meta.writeUInt32LE(wanted, 16);
+      if (first) this.allocations.push({ slot, generation: gen, capacity });
+      await this.step([{ kind: A.payloadComplete, op: action.op, meta }]);
+      return;
+    }
+    if (action.kind === A.peerReady) { this.ready = true; return; }
+    if (action.kind === A.deliver) {
+      if (action.meta.length < 16) throw new Error('short delivery metadata');
+      const payloadBytes = action.meta.readUInt32LE(8);
+      const partCount = action.meta.readUInt32LE(12);
+      if (partCount < 1 || partCount > 64 || action.meta.length < 16 + partCount * 4) {
+        throw new Error('invalid delivery part metadata');
+      }
+      const lengths = [];
+      for (let i = 0; i < partCount; i += 1) lengths.push(action.meta.readUInt32LE(16 + i * 4));
+      const slot = action.meta.readUInt32LE(0);
+      const gen = action.meta.readUInt32LE(4);
+      const buffer = this.buffers.get(`${slot}/${gen}`);
+      if (!buffer || payloadBytes !== 2 && payloadBytes !== 3) throw new Error('unexpected delivery buffer or length');
+      const total = lengths.reduce((sum, length) => sum + length, 0);
+      if (total !== payloadBytes) throw new Error('delivery part lengths do not equal payload size');
+      const parts = [];
+      let cursor = 0;
+      for (const length of lengths) { parts.push(Buffer.from(buffer.subarray(cursor, cursor + length))); cursor += length; }
+      this.deliveries.push({ channel: action.channel, parts: parts.map((part) => part.toString('utf8')) });
+      this.pendingEvents.push({ kind: A.deliveryReleased, op: action.op });
+      return;
+    }
+    if (action.kind === A.releaseBuffer) {
+      if (action.meta.length < 8) throw new Error('short release metadata');
+      const key = `${action.meta.readUInt32LE(0)}/${action.meta.readUInt32LE(4)}`;
+      if (!this.buffers.delete(key)) throw new Error('duplicate or unknown release_buffer');
+      const [slot, generation] = key.split('/').map(Number);
+      this.releaseHandles.push({ slot, generation });
+      this.releases += 1;
+      return;
+    }
+    if ([A.remoteReady, A.negotiationDeadline, A.assemblyDeadline, A.sendResult, A.sendLocalDone].includes(action.kind)) return;
+    if ([A.abort, A.attachRefused].includes(action.kind)) throw new Error(`core aborted with action ${action.kind}`);
+    if (action.kind === A.peerClosed) { this.closed = true; return; }
+    throw new Error(`unsupported core action ${action.kind}`);
+  }
+
+  allocateBuffer(capacity) {
+    for (let slot = 0; slot < P.maxBufferSlots; slot += 1) {
+      const generation = this.generations[slot];
+      if (generation === 0xffffffff || [...this.buffers.keys()].some((key) => key.startsWith(`${slot}/`))) continue;
+      const next = generation + 1;
+      this.generations[slot] = next;
+      this.buffers.set(`${slot}/${next}`, Buffer.alloc(capacity));
+      return { slot, gen: next };
+    }
+    throw new Error('payload buffer slots exhausted');
+  }
+
+  async run() {
+    await this.step([{ kind: A.attach }]);
+    while (!this.closed) await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+
+  async readExact(size) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > 16 * 1024 * 1024) throw new Error(`invalid bounded read ${size}`);
+    const result = Buffer.alloc(size);
+    let chunkIndex = 0;
+    for (let offset = 0; offset < size;) {
+      if (this.rx.length === 0) {
+        const chunk = await new Promise((resolve, reject) => {
+          const onData = (value) => { cleanup(); resolve(value); };
+          const onEnd = () => { cleanup(); reject(new Error('unexpected EOF')); };
+          const onError = (error) => { cleanup(); reject(error); };
+          const cleanup = () => { this.socket.off('data', onData); this.socket.off('end', onEnd); this.socket.off('error', onError); };
+          this.socket.once('data', onData); this.socket.once('end', onEnd); this.socket.once('error', onError);
+          this.socket.resume();
+        });
+        this.rx = Buffer.from(chunk);
+      }
+      const limit = [1, 3, 5][chunkIndex % 3];
+      chunkIndex += 1;
+      const take = Math.min(limit, size - offset, this.rx.length);
+      this.rx.copy(result, offset, 0, take);
+      this.rx = this.rx.subarray(take);
+      offset += take;
+    }
+    return result;
+  }
+}
+
+function u32(value) { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value); return bytes; }
+
+async function writeChunk(socket, chunk) {
+  await new Promise((resolve, reject) => socket.write(chunk, (error) => error ? reject(error) : resolve()));
+}
+
+const wasmPath = process.argv[2];
+if (!wasmPath) throw new Error('usage: node_peer.mjs core.wasm');
+const bytes = await readFile(wasmPath);
+const module = await WebAssembly.compile(bytes);
+if (WebAssembly.Module.imports(module).length !== 0) throw new Error('Wasm core imports host functions');
+const exports = (await WebAssembly.instantiate(module)).exports;
+if (exports.abi_version() !== 1 || exports.memory.buffer.byteLength !== 2_359_296) {
+  throw new Error('Wasm ABI revision or initial memory size mismatch');
+}
+const memoryBase = exports.region(1) - 16;
+if (memoryBase !== 1072) throw new Error(`unexpected ABI linear-memory base ${memoryBase}`);
+for (const [id, offset, capacity] of [
+  [1, 16, 9508], [2, 9528, 512], [3, 10040, 288], [4, 10328, 2560], [5, 12888, 24320],
+]) {
+  if (exports.region(id) !== memoryBase + offset || exports.capacity(id) !== capacity ||
+      memoryBase + offset + capacity > exports.memory.buffer.byteLength) {
+    throw new Error(`Wasm region ${id} does not match ABI revision 1`);
+  }
+}
+const server = await import('node:net').then(({ createServer }) => createServer());
+server.listen(0, '127.0.0.1');
+await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+const address = server.address();
+process.stdout.write(`${JSON.stringify({ host: address.address, port: address.port })}\n`);
+const socket = await new Promise((resolve, reject) => { server.once('connection', resolve); server.once('error', reject); });
+server.close();
+socket.setNoDelay(true);
+const host = new CoreHost(exports, socket);
+host.init();
+await host.run();
+process.stdout.write(`${JSON.stringify({ deliveries: host.deliveries, credits: host.credits.map((frame) => frame.toString('base64')), releases: host.releases, allocations: host.allocations, releaseHandles: host.releaseHandles, dataFrames: host.dataFrames.map((frame) => frame.toString('base64')), liveBuffers: host.buffers.size })}\n`);

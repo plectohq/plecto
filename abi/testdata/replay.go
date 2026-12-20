@@ -313,11 +313,13 @@ type outboundTestPeer struct {
 }
 
 type replayTrace struct {
-	Scenario string `json:"scenario"`
-	Input    []byte `json:"input"`
-	Actions  []byte `json:"actions"`
-	Delivery []byte `json:"delivery"`
-	Credit   []byte `json:"credit"`
+	Scenario         string   `json:"scenario"`
+	Input            []byte   `json:"input"`
+	Actions          []byte   `json:"actions"`
+	Delivery         []byte   `json:"delivery"`
+	Credit           []byte   `json:"credit"`
+	DataFrames       [][]byte `json:"data_frames"`
+	PeerCreditFrames [][]byte `json:"peer_credit_frames"`
 }
 
 func replay(nativeRunner string, test scenario, tracePath string) error {
@@ -756,12 +758,13 @@ func exchange(input io.Writer, output io.Reader, test scenario, trace *replayTra
 		}
 	}
 	if test.outbound != "" {
-		return exchangeOutbound(input, output, test.outbound, dataOp, test.outboundChannel)
+		return exchangeOutbound(input, output, test.outbound, dataOp, test.outboundChannel, trace)
 	}
 	return nil
 }
 
-func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOperation, remoteChannel uint32) error {
+func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOperation, remoteChannel uint32,
+	trace *replayTrace) error {
 	if remoteChannel == 0 {
 		remoteChannel = 3
 	}
@@ -891,6 +894,9 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		if !bytes.Equal(finalExpected, expected) {
 			return 0, fmt.Errorf("written wire frame %x, want %x", finalExpected, expected)
 		}
+		if trace != nil {
+			trace.DataFrames = append(trace.DataFrames, append([]byte(nil), finalExpected...))
+		}
 		if expectedActions == 3 {
 			headerOperation, err := request(output, abi.ActionReadHeader, 12)
 			if err != nil {
@@ -943,6 +949,9 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			Body: binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, creditBytes), slots)}).AppendTo(nil)
 		if err != nil {
 			return 0, err
+		}
+		if trace != nil {
+			trace.PeerCreditFrames = append(trace.PeerCreditFrames, append([]byte(nil), frame...))
 		}
 		if err := writeEvent(input, abi.EventMetadataRead, header, frame[:12], scenario{}); err != nil {
 			return 0, err

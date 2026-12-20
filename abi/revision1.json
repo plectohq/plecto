@@ -150,7 +150,7 @@
         "part_length_60", "part_length_61", "part_length_62", "part_length_63"
       ],
       "max_payload_bytes": 276,
-      "legal_state": "The host has validated a live packed buffer generation and range against its capacity. The part count is 1–64, the checked part-length sum equals payload_bytes, and all message, frame, byte-credit and slot-credit limits fit before reservation. The connection is ready, its two-message per-peer outbound queue has room, no CREDIT pair is deferred, and the local channel maps to a remote declaration.",
+      "legal_state": "The host has validated a live packed buffer generation and range against its capacity. The part count is 1–64, the checked part-length sum equals payload_bytes, and all message, frame, byte-credit and slot-credit limits fit before reservation. The connection is ready, its two-message per-peer outbound queue has room, and the local channel maps to a remote declaration.",
       "ownership": "Rejection retains caller ownership. Acceptance transfers one host reference for the exact buffer generation and range until send_local_done and release_buffer.",
       "error": "Malformed ABI records are batch errors; protocol or credit violations abort the connection."
     },

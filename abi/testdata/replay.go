@@ -170,6 +170,8 @@ func main() {
 			manifest: []wire.Frame{declaration(3, "control", 4, 2, 4), ready}, outbound: "queue-close"},
 		{name: "deferred CREDIT cannot include a queued unstarted send",
 			manifest: []wire.Frame{declaration(3, "control", 6, 3, 6), ready}, outbound: "queue-credit"},
+		{name: "queued send is admitted while a final-write CREDIT is deferred",
+			manifest: []wire.Frame{declaration(3, "control", 4, 2, 4), ready}, outbound: "queue-deferred"},
 		{name: "zero-byte active LAST can justify one deferred CREDIT slot",
 			manifest: []wire.Frame{declaration(3, "control", 1, 1, 1), ready}, outbound: "queue-zero-credit"},
 		{name: "fanout isolates duplicate peer operation IDs with recipient tokens",
@@ -671,13 +673,15 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		if accepted && reason != 0 || !accepted && reason == 0 {
 			return buffer.Handle{}, false, fmt.Errorf("send admission result and reason disagree")
 		}
-		if (mode == "queue-two" || mode == "fragmented-deferred-mixed") && operation == 903 && reason != 6 {
-			return buffer.Handle{}, false, fmt.Errorf("third queued send reason %d, want exhausted credit", reason)
+		if (mode == "queue-two" || mode == "fragmented-deferred-mixed") && operation == 903 && reason != 6 ||
+			mode == "queue-deferred" && operation == 904 && reason != 6 {
+			return buffer.Handle{}, false, fmt.Errorf("over-credit send reason %d, want exhausted credit", reason)
 		}
 		wantCount := int32(1)
 		queued := mode == "queue-two" && operation == 902 ||
 			(mode == "queue-close" || mode == "queue-credit") && operation == 903 ||
 			mode == "queue-close" && operation == 902 ||
+			mode == "queue-deferred" && (operation == 902 || operation == 903) ||
 			mode == "fragmented-deferred-mixed" && operation == 902
 		if accepted && !queued {
 			wantCount = 2
@@ -1088,6 +1092,128 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		}
 		headerOperation, err = finish(nextWrite, uint32(len(nextFrame)), nextFrame, nextHandle, data,
 			902, nextFrame, 2, headerOperation)
+		if err != nil {
+			return err
+		}
+		return closePeer(input, output)
+	}
+
+	if mode == "queue-deferred" {
+		firstData := []byte("ab")
+		firstHandle, accepted, err := submit(firstData, 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("deferred-credit active send admission failed: %v", err)
+		}
+		firstFrame, err := frameFor(firstData)
+		if err != nil {
+			return err
+		}
+		firstWrite, firstBytes, _, err := start(firstHandle, 2, firstData, 901, firstFrame)
+		if err != nil || !bytes.Equal(firstBytes, firstFrame) {
+			return fmt.Errorf("deferred-credit active frame mismatch: %v", err)
+		}
+		if _, err := receiveCredit(headerOperation, remoteChannel, 2, 1, true); err != nil {
+			return fmt.Errorf("active final-write CREDIT did not defer: %v", err)
+		}
+
+		secondData := []byte("cd")
+		secondHandle, accepted, err := submit(secondData, 902)
+		if err != nil || !accepted {
+			return fmt.Errorf("waiting send was not admitted during deferred CREDIT: %v", err)
+		}
+
+		if err := completeWrite(input, firstWrite, uint32(len(firstFrame))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 3); err != nil {
+			return err
+		}
+		action, done, err := readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 901 ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 1 {
+			return fmt.Errorf("active send did not settle before its queued successor: %v", err)
+		}
+		action, released, err := readAction(output, abi.ActionReleaseBuffer)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 901 {
+			return fmt.Errorf("active send did not release before its queued successor: %v", err)
+		}
+		firstReleased := buffer.Handle{
+			Slot:       binary.LittleEndian.Uint32(released[abi.ActionReleaseBufferBufferSlot:]),
+			Generation: binary.LittleEndian.Uint32(released[abi.ActionReleaseBufferBufferGeneration:]),
+		}
+		if firstReleased != firstHandle || !ledger.Release(firstReleased) {
+			return fmt.Errorf("active deferred-credit send released the wrong buffer")
+		}
+		secondFrame, err := frameFor(secondData)
+		if err != nil {
+			return err
+		}
+		secondWrite, secondBytes, secondCursor, err := readDataWrite(output, secondHandle, 2,
+			secondData, 902, secondFrame)
+		if err != nil || secondCursor != 0 || !bytes.Equal(secondBytes, secondFrame) {
+			return fmt.Errorf("queued send did not start after deferred CREDIT settled: %v", err)
+		}
+		secondStarted := eventRecord(abi.EventSendWriteStarted, 902, slot, generation, 0, scenario{})
+		if err := writeBatch(input, 0, secondStarted[:], nil); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return err
+		}
+
+		thirdData := []byte("ef")
+		thirdHandle, accepted, err := submit(thirdData, 903)
+		if err != nil || !accepted {
+			return fmt.Errorf("deferred CREDIT did not restore exactly one send slot: %v", err)
+		}
+		extraHandle, accepted, err := submit([]byte("g"), 904)
+		if err != nil || accepted {
+			return fmt.Errorf("deferred CREDIT restored more than its exact pair: %v", err)
+		}
+		if _, ok := ledger.Bytes(extraHandle); !ok || !ledger.Release(extraHandle) {
+			return fmt.Errorf("rejected over-credit send lost caller buffer ownership")
+		}
+
+		if err := completeWrite(input, secondWrite, uint32(len(secondFrame))); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 3); err != nil {
+			return err
+		}
+		action, done, err = readAction(output, abi.ActionSendLocalDone)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 902 ||
+			binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 1 {
+			return fmt.Errorf("first queued send did not settle before its successor: %v", err)
+		}
+		action, released, err = readAction(output, abi.ActionReleaseBuffer)
+		if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != 902 {
+			return fmt.Errorf("first queued send did not release before its successor: %v", err)
+		}
+		secondReleased := buffer.Handle{
+			Slot:       binary.LittleEndian.Uint32(released[abi.ActionReleaseBufferBufferSlot:]),
+			Generation: binary.LittleEndian.Uint32(released[abi.ActionReleaseBufferBufferGeneration:]),
+		}
+		if secondReleased != secondHandle || !ledger.Release(secondReleased) {
+			return fmt.Errorf("first queued send released the wrong buffer")
+		}
+		thirdFrame, err := frameFor(thirdData)
+		if err != nil {
+			return err
+		}
+		thirdWrite, thirdBytes, thirdCursor, err := readDataWrite(output, thirdHandle, 2,
+			thirdData, 903, thirdFrame)
+		if err != nil || thirdCursor != 0 || !bytes.Equal(thirdBytes, thirdFrame) {
+			return fmt.Errorf("second queued send did not start after its predecessor: %v", err)
+		}
+		thirdStarted := eventRecord(abi.EventSendWriteStarted, 903, slot, generation, 0, scenario{})
+		if err := writeBatch(input, 0, thirdStarted[:], nil); err != nil {
+			return err
+		}
+		if err := expectStatus(output, 0); err != nil {
+			return err
+		}
+		headerOperation, err = finish(thirdWrite, uint32(len(thirdFrame)), thirdFrame,
+			thirdHandle, thirdData, 903, thirdFrame, 3, 0)
 		if err != nil {
 			return err
 		}

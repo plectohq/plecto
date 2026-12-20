@@ -883,7 +883,7 @@ static void submit_send(uint32_t slot, const uint8_t *event) {
         } else if (conn->send_available_bytes[channel - 1] < payload_bytes ||
                    conn->send_available_slots[channel - 1] == 0) {
             reason = 6;
-        } else if (conn->deferred_credit || (conn->send_operation != 0 && conn->queued_send.active) ||
+        } else if ((conn->send_operation != 0 && conn->queued_send.active) ||
                    (conn->send_operation == 0 &&
                     (conn->write_phase != WRITE_DONE || conn->write_operation != 0)) ||
                    operation == conn->send_operation ||

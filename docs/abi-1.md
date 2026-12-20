@@ -122,5 +122,6 @@ This remains an internal reference-core gate. Its packed-buffer representation i
 scatter/gather API, and its outbound queue holds at most two messages per connection. It has no public
 cancellation API, real transport adapter, network interoperability or fairness proof. The Go-to-native replay
 checks the schema boundary and bounded host model, not a production network connection.
-The current reference gate rejects a new submission as busy while it holds a deferred CREDIT pair for an
-in-flight final frame. That restriction preserves the earlier one-send transition and is not a wire requirement.
+The reference gate permits one waiting submission while it holds a deferred CREDIT pair for an in-flight final
+frame. The pair must fit fully written outstanding credit plus the active final frame. The waiting send must fit
+currently available credit. Queued, unstarted bytes never justify a returned pair.

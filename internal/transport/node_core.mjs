@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 
 const progress = [];
+const fragmentedFirstPartBytes = 16_371;
+const fragmentedPayloadBytes = fragmentedFirstPartBytes + 2;
 function trace(message) {
   if (progress.length >= 64) return;
   progress.push(message);
@@ -31,11 +33,12 @@ const P = {
 };
 
 class CoreHost {
-  constructor(exports, socket) {
+  constructor(exports, socket, fragmented) {
     this.core = exports;
     this.memory = new DataView(exports.memory.buffer);
     this.bytes = new Uint8Array(exports.memory.buffer);
     this.socket = socket;
+    this.fragmented = fragmented;
     this.now = process.hrtime.bigint() / 1000n;
     this.buffers = new Map();
     this.frame = null;
@@ -57,6 +60,7 @@ class CoreHost {
     this.sendLifecycle = [];
     this.writeLifecycle = [];
     this.deferReadActions = 0;
+    this.allowCreditBody = false;
     this.deferredReadActions = [];
     this.pendingEvents = [];
   }
@@ -73,10 +77,11 @@ class CoreHost {
     config.writeBigUInt64LE(4096n, 28);
     config.writeBigUInt64LE(5_000_000n, 36);
     const decl = P.configSize;
+    const windowBytes = this.fragmented ? 20_000 : 4;
     config.writeUInt32LE(3, decl);
-    config.writeUInt32LE(4, decl + 4);
+    config.writeUInt32LE(windowBytes, decl + 4);
     config.writeUInt32LE(1, decl + 8);
-    config.writeUInt32LE(4, decl + 12);
+    config.writeUInt32LE(windowBytes, decl + 12);
     config.writeUInt32LE(7, decl + 16);
     config.write('control', decl + P.declarationSize, 'ascii');
     this.bytes.set(config, this.region(A.config));
@@ -165,8 +170,9 @@ class CoreHost {
     if (frame.length < 12) throw new Error('short core frame write');
     if (frame[2] === P.credit) this.credits.push(Buffer.from(frame));
     let chunkIndex = 0;
+    const chunkLimits = this.fragmented ? [4_093, 3, 1] : [1, 3, 5];
     for (let offset = 0; offset < frame.length;) {
-      const limit = [1, 3, 5][chunkIndex % 3];
+      const limit = chunkLimits[chunkIndex % chunkLimits.length];
       chunkIndex += 1;
       const end = Math.min(offset + limit, frame.length);
       try { await writeChunk(this.socket, frame.subarray(offset, end)); }
@@ -179,28 +185,63 @@ class CoreHost {
     if (isData) {
       this.writeLifecycle.push('wire_written');
       this.deferReadActions -= 1;
-      while (this.deferredReadActions.length) {
-        this.writeLifecycle.push('read_serviced');
-        await this.action(this.deferredReadActions.shift());
-      }
+      const finalDataFrame = (frame[3] & P.last) !== 0;
+      if (finalDataFrame) await this.serviceEarlyCredit();
       this.writeLifecycle.push('write_complete_submitted');
       await this.step([{ kind: A.writeComplete, op: action.op, meta: u32(frame.length) }]);
+      if (finalDataFrame) await this.serviceDeferredReads();
       return;
     }
     await this.step([{ kind: A.writeComplete, op: action.op, meta: u32(frame.length) }]);
   }
 
+  async serviceDeferredReads() {
+    while (this.deferredReadActions.length) {
+      this.writeLifecycle.push('read_serviced');
+      await this.action(this.deferredReadActions.shift());
+    }
+  }
+
+  async serviceEarlyCredit() {
+    const action = this.deferredReadActions.shift();
+    if (!action) return;
+    if (action.kind !== A.readHeader) {
+      this.deferredReadActions.unshift(action);
+      return;
+    }
+    const header = await this.readExact(12);
+    this.writeLifecycle.push('read_serviced');
+    if (header[2] !== P.credit) {
+      this.deferredReadActions.unshift({ ...action, header });
+      return;
+    }
+    this.frame = Buffer.from(header);
+    this.deferReadActions += 1;
+    this.allowCreditBody = true;
+    try {
+      await this.step([{ kind: A.metadata, op: action.op, meta: header }]);
+    } finally {
+      this.allowCreditBody = false;
+      this.deferReadActions -= 1;
+    }
+  }
+
   async action(action) {
     if (this.deferReadActions > 0 && [A.readHeader, A.readHello, A.readDeclaration, A.readDataMetadata].includes(action.kind)) {
-      this.deferredReadActions.push(action);
-      this.writeLifecycle.push('read_deferred');
-      return;
+      if (action.kind === A.readDataMetadata && this.allowCreditBody &&
+          action.meta.length >= 4 && action.meta.readUInt32LE(0) === 8) {
+        this.allowCreditBody = false;
+      } else {
+        this.deferredReadActions.push(action);
+        this.writeLifecycle.push('read_deferred');
+        return;
+      }
     }
     if ([A.readHeader, A.readHello, A.readDeclaration, A.readDataMetadata].includes(action.kind)) {
       const wanted = action.meta.readUInt32LE(0);
       let bytes;
       trace(`read start kind=${action.kind} op=${action.op} requested=${wanted}`);
-      try { bytes = await this.readExact(wanted); }
+      try { bytes = action.header ? Buffer.from(action.header) : await this.readExact(wanted); }
       catch (error) {
         if (error.message === 'unexpected EOF') {
           await this.step([{ kind: A.transportClosed, meta: u32(1) }]);
@@ -250,16 +291,16 @@ class CoreHost {
     }
     if (action.kind === A.peerReady) {
       this.ready = true;
-      const payload = Buffer.from('up');
+      const parts = this.fragmented ? [Buffer.alloc(fragmentedFirstPartBytes, 0x61), Buffer.from('bc')] : [Buffer.from('up'), Buffer.alloc(0)];
+      const payload = Buffer.concat(parts);
       this.buffers.set(`${P.sendBufferSlot}/${P.sendBufferGeneration}`, payload);
-      const meta = Buffer.alloc(28);
+      const meta = Buffer.alloc(20 + parts.length * 4);
       meta.writeUInt32LE(P.sendBufferSlot, 0);
       meta.writeUInt32LE(P.sendBufferGeneration, 4);
       meta.writeUInt32LE(0, 8);
       meta.writeUInt32LE(payload.length, 12);
-      meta.writeUInt32LE(2, 16);
-      meta.writeUInt32LE(2, 20);
-      meta.writeUInt32LE(0, 24);
+      meta.writeUInt32LE(parts.length, 16);
+      parts.forEach((part, index) => meta.writeUInt32LE(part.length, 20 + index * 4));
       this.pendingEvents.push({ kind: A.submitSend, op: P.sendOperation, channel: 3, meta });
       return;
     }
@@ -275,7 +316,9 @@ class CoreHost {
       const slot = action.meta.readUInt32LE(0);
       const gen = action.meta.readUInt32LE(4);
       const buffer = this.buffers.get(`${slot}/${gen}`);
-      if (!buffer || payloadBytes !== 2 && payloadBytes !== 3) throw new Error('unexpected delivery buffer or length');
+      if (!buffer || (this.fragmented ? payloadBytes !== fragmentedPayloadBytes : payloadBytes !== 2 && payloadBytes !== 3)) {
+        throw new Error('unexpected delivery buffer or length');
+      }
       const total = lengths.reduce((sum, length) => sum + length, 0);
       if (total !== payloadBytes) throw new Error('delivery part lengths do not equal payload size');
       const parts = [];
@@ -339,6 +382,7 @@ class CoreHost {
     if (!Number.isSafeInteger(size) || size < 0 || size > 16 * 1024 * 1024) throw new Error(`invalid bounded read ${size}`);
     const result = Buffer.alloc(size);
     let chunkIndex = 0;
+    const chunkLimits = this.fragmented ? [4_093, 3, 1] : [1, 3, 5];
     for (let offset = 0; offset < size;) {
       if (this.rx.length === 0) {
         const chunk = await new Promise((resolve, reject) => {
@@ -351,7 +395,7 @@ class CoreHost {
         });
         this.rx = Buffer.from(chunk);
       }
-      const limit = [1, 3, 5][chunkIndex % 3];
+      const limit = chunkLimits[chunkIndex % chunkLimits.length];
       chunkIndex += 1;
       const take = Math.min(limit, size - offset, this.rx.length);
       this.rx.copy(result, offset, 0, take);
@@ -407,7 +451,7 @@ if (process.argv[3] === '--connect') {
   server.close();
 }
 socket.setNoDelay(true);
-const host = new CoreHost(exports, socket);
+const host = new CoreHost(exports, socket, process.argv.includes('--fragmented'));
 host.init();
 await host.run();
 process.stdout.write(`${JSON.stringify({ deliveries: host.deliveries, credits: host.credits.map((frame) => frame.toString('base64')), receivedCredits: host.receivedCredits.map((frame) => frame.toString('base64')), releases: host.releases, allocations: host.allocations, releaseHandles: host.releaseHandles, dataFrames: host.dataFrames.map((frame) => frame.toString('base64')), sentDataFrames: host.sentDataFrames.map((frame) => frame.toString('base64')), sendAccepted: host.sendAccepted, sendLocalDone: host.sendLocalDone, sendReleaseHandles: host.sendReleaseHandles, sendLifecycle: host.sendLifecycle, writeLifecycle: host.writeLifecycle, liveBuffers: host.buffers.size })}\n`);

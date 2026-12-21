@@ -274,13 +274,19 @@ func (s SendStatus) String() string {
 	return "unknown"
 }
 
-// TrySend makes one nonblocking admission pass: it does not wait for peer credit, queue room or
-// send budget. It does wait, bounded by ctx, for the connection's owner goroutine to take the
-// call, which can be delayed while the owner writes to a slow peer. The status says what
-// happened to the message; see the SendStatus values. The error is non-nil only when parts is
-// not 1 to 64 parts, or ctx ended before the answer arrived. In the second case the message may
-// still have been accepted. Like Send, TrySend copies parts and the message counts against the
-// send budget until the connection is done with the copy.
+// TrySend makes one nonblocking admission attempt and never waits for peer credit, queue room,
+// send budget or the network. It hands the message to the connection's owner goroutine only if
+// that goroutine is ready to take it at this instant; if it is busy or blocked writing to the
+// peer, TrySend returns SendWouldBlock at once, so a busy but healthy connection can also
+// answer SendWouldBlock and the caller should retry. Once the owner has the message it decides
+// before doing any I/O, and the status is that decision: SendAccepted is returned only after the
+// connection took ownership of its copy, and any other status means nothing was queued and
+// nothing will be sent later. ctx is checked before the handoff only; canceling it afterwards
+// does not undo an accepted message. The error is non-nil only when parts is not 1 to 64 parts,
+// or ctx had already ended. Like Send, TrySend copies parts and the copy counts against the send
+// budget; a refused call releases its copy before returning, so a refusal holds at most
+// MaxSendMessageBytes plus the per-send overhead for the duration of the call, and none when the
+// budget itself is full.
 func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, error) {
 	c := ch.c
 	total, err := sendSize(parts, c.cfg.MaxSendMessageBytes)
@@ -304,14 +310,18 @@ func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, er
 	req := newSendReq(ctx, parts, total, int(ch.id-1))
 	req.admitted = make(chan struct{})
 	select {
-	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
 	case <-c.done:
-		c.sendBudget.release(req.chIdx, req.n) // the owner never saw the request
-		return SendUnavailable, nil
-	case <-ctx.Done():
 		c.sendBudget.release(req.chIdx, req.n)
-		return 0, ctx.Err()
+		return SendUnavailable, nil
+	default:
 	}
+	select {
+	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
+	default: // the owner is busy or blocked in a write: refuse and give the copy back
+		c.sendBudget.release(req.chIdx, req.n)
+		return SendWouldBlock, nil
+	}
+	// The owner decides before it does any I/O, so this wait is short and always ends.
 	select {
 	case <-req.admitted:
 		return SendAccepted, nil
@@ -322,9 +332,6 @@ func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, er
 		default:
 		}
 		return tryStatus(err)
-	case <-ctx.Done():
-		c.signal()
-		return 0, ctx.Err()
 	}
 }
 

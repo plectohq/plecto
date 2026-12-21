@@ -240,8 +240,8 @@ func (c *Conn) onCommand(cmd command) {
 			c.finishReq(cmd.send, c.sendErrFor(c.err))
 			return
 		}
-		if cmd.send.admitted != nil && len(cmd.ch.parked) > 0 { // a TrySend must not jump the queue
-			c.finishReq(cmd.send, errWouldBlock)
+		if r := cmd.send; r.admitted != nil {
+			c.tryAdmit(cmd.ch, r)
 			return
 		}
 		cmd.ch.parked = append(cmd.ch.parked, cmd.send)
@@ -689,6 +689,23 @@ func (c *Conn) uncharge(r *sendReq) {
 	if r.charged {
 		r.charged = false
 		c.sendBudget.release(r.chIdx, r.n)
+	}
+}
+
+// tryAdmit decides a TrySend on the spot. The core step does no I/O (frames only join c.writes),
+// so this never waits on the network. Every path answers r before it returns.
+func (c *Conn) tryAdmit(ch *Channel, r *sendReq) {
+	switch {
+	case c.closing:
+		c.finishReq(r, ErrClosed)
+	case len(ch.parked) > 0: // a TrySend must not jump the queue
+		c.finishReq(r, errWouldBlock)
+	default:
+		ch.parked = append(ch.parked, r)
+		if !c.admitHead(ch) { // the core ended or the stream is closing
+			ch.parked = nil
+			c.finishReq(r, ErrClosed)
+		}
 	}
 }
 

@@ -389,3 +389,120 @@ func TestNodeRefusesManifestOverInboundLimit(t *testing.T) {
 		t.Fatal("MaxPeers over 1024 accepted")
 	}
 }
+
+func oneSlotNode(t *testing.T) (*plecto.Node, net.Listener) {
+	t.Helper()
+	cfg := nodeConfig()
+	cfg.MaxPeers = 1
+	n, err := plecto.NewNode(cfg)
+	noErr(t, err)
+	t.Cleanup(func() { _ = n.Close() })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	noErr(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	return n, ln
+}
+
+// wantRefused checks that the node has no free slot.
+func wantRefused(t *testing.T, n *plecto.Node) {
+	t.Helper()
+	a, b := net.Pipe()
+	defer b.Close()
+	_, err := n.Attach(testCtx(t), a)
+	errIs(t, err, plecto.ErrTooManyPeers)
+}
+
+// attachEventually retries until the node has a free slot.
+func attachEventually(t *testing.T, n *plecto.Node, ln net.Listener) (*plecto.Peer, *plecto.Conn) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if p, w := attachWorkerTry(n, ln); p != nil {
+			t.Cleanup(func() { _ = w.Close() })
+			return p, w
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no slot became free")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestNodeKeepsReservationWhileDeliveriesAreHeldOrQueued(t *testing.T) {
+	n, ln := oneSlotNode(t)
+	lastGen := uint64(0)
+	for round := range 3 {
+		p, w := attachWorker(t, n, ln)
+		if p.Generation() <= lastGen {
+			t.Fatalf("round %d: generation %d did not increase", round, p.Generation())
+		}
+		lastGen = p.Generation()
+		noErr(t, w.Channel("control").Send(testCtx(t), []byte("held")))
+		held, err := n.Channel("control").Receive(testCtx(t))
+		noErr(t, err)
+		noErr(t, w.Channel("preview").Send(testCtx(t), []byte("queued"))) // never received yet
+		time.Sleep(100 * time.Millisecond)
+		noErr(t, w.Close())
+		<-p.Done()
+		time.Sleep(100 * time.Millisecond)
+
+		wantRefused(t, n) // the lost peer's deliveries still hold its slot
+		held.Release()
+		held.Release()    // a second release must not free anything twice
+		wantRefused(t, n) // the queued preview still holds it
+		q, err := n.Channel("preview").Receive(testCtx(t))
+		noErr(t, err)
+		if q.Peer() != p || !bytes.Equal(q.Parts()[0], []byte("queued")) {
+			t.Fatal("queued delivery changed")
+		}
+		q.Release()
+		time.Sleep(100 * time.Millisecond)
+	}
+	// After the last release exactly one slot is free: one attach works, a second is refused.
+	attachEventually(t, n, ln)
+	wantRefused(t, n)
+}
+
+func TestNodeCloseDoesNotWaitForHeldDeliveries(t *testing.T) {
+	before := runtime.NumGoroutine()
+	n, ln := oneSlotNode(t)
+	p, w := attachWorker(t, n, ln)
+	noErr(t, w.Channel("control").Send(testCtx(t), []byte("held")))
+	held, err := n.Channel("control").Receive(testCtx(t))
+	noErr(t, err)
+	noErr(t, w.Channel("preview").Send(testCtx(t), []byte("queued")))
+	time.Sleep(100 * time.Millisecond)
+	noErr(t, w.Close())
+	<-p.Done()
+
+	done := make(chan struct{})
+	go func() { _ = n.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close waited for a held delivery")
+	}
+	held.Release() // still safe after Close
+	held.Release()
+	time.Sleep(300 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > before+4 {
+		t.Fatalf("goroutines grew from %d to %d", before, after)
+	}
+}
+
+func TestNodeReleaseRacingLoss(t *testing.T) {
+	n, ln := oneSlotNode(t)
+	for range 15 {
+		p, w := attachEventually(t, n, ln)
+		noErr(t, w.Channel("control").Send(testCtx(t), []byte("x")))
+		d, err := n.Channel("control").Receive(testCtx(t))
+		noErr(t, err)
+		go d.Release()
+		go d.Release()
+		noErr(t, w.Close())
+		<-p.Done()
+	}
+	// The slot came back exactly once each time: one peer fits, and a second is refused.
+	attachEventually(t, n, ln)
+	wantRefused(t, n)
+}

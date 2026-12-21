@@ -445,6 +445,9 @@ func (d *Delivery) Parts() [][]byte { return d.parts }
 // to call more than once. The caller must not use Parts afterwards.
 func (d *Delivery) Release() {
 	d.once.Do(func() {
+		if d.peer != nil {
+			defer d.peer.n.unhold(d.peer, -1)
+		}
 		d.c.relMu.Lock()
 		d.c.relOps = append(d.c.relOps, d.op)
 		d.c.relMu.Unlock()

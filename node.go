@@ -45,6 +45,29 @@ type Node struct {
 type Peer struct {
 	gen  uint64
 	conn *Conn
+	n    *Node
+	// guarded by n.mu: the peer's slot and reservation return once it is lost and hold is zero
+	hold  int // forwarders still running plus deliveries not yet released
+	lost  bool
+	freed bool
+}
+
+// unhold drops one hold on p and returns its slot and reservation if that was the last one after loss.
+func (n *Node) unhold(p *Peer, delta int) {
+	n.mu.Lock()
+	p.hold += delta
+	n.maybeFree(p)
+	n.mu.Unlock()
+}
+
+// maybeFree returns the slot and reserved bytes of a lost peer, exactly once, when nothing from it
+// is queued, held or being forwarded any more. Callers hold n.mu.
+func (n *Node) maybeFree(p *Peer) {
+	if p.lost && p.hold == 0 && !p.freed {
+		p.freed = true
+		n.slots--
+		n.reserved -= n.perPeer
+	}
 }
 
 // NewNode checks cfg once; every attached connection then uses it. Do not call Receive on the
@@ -73,6 +96,9 @@ func NewNode(cfg Config) (*Node, error) {
 	return n, nil
 }
 
+// A lost peer keeps its slot and reservation until every delivery received from it has been
+// released, so a caller that holds deliveries can delay the admission of new peers.
+//
 // Attach negotiates over nc, which the caller has already connected and authorized, and returns
 // the new Peer once it is ready. It takes ownership of nc and closes it on every error. It fails
 // with ErrTooManyPeers, before touching nc's stream, when MaxPeers or the inbound byte limit would
@@ -124,7 +150,7 @@ func (n *Node) Attach(ctx context.Context, nc net.Conn) (*Peer, error) {
 		return nil, err
 	}
 	n.nextGen++
-	p := &Peer{gen: n.nextGen, conn: conn}
+	p := &Peer{gen: n.nextGen, conn: conn, n: n, hold: len(n.names)}
 	n.peers = append(n.peers, p)
 	n.wg.Add(len(n.names) + 1)
 	n.mu.Unlock()
@@ -138,6 +164,7 @@ func (n *Node) Attach(ctx context.Context, nc net.Conn) (*Peer, error) {
 // forward moves each message the peer receives on one channel to the Node's queue.
 func (n *Node) forward(p *Peer, name string) {
 	defer n.wg.Done()
+	defer n.unhold(p, -1) // the forwarder's own hold
 	ch, q := p.conn.Channel(name), n.queues[name]
 	for {
 		d, err := ch.Receive(context.Background()) // ends when the peer's connection ends
@@ -145,6 +172,7 @@ func (n *Node) forward(p *Peer, name string) {
 			return
 		}
 		d.peer = p
+		n.unhold(p, 1) // released by Delivery.Release
 		select {
 		case q <- d: // a lost peer's messages stay deliverable until released
 		case <-n.closed:
@@ -161,11 +189,11 @@ func (n *Node) forgetWhenLost(p *Peer) {
 	for i, x := range n.peers {
 		if x == p {
 			n.peers = append(n.peers[:i:i], n.peers[i+1:]...)
-			n.slots--
-			n.reserved -= n.perPeer
 			break
 		}
 	}
+	p.lost = true
+	n.maybeFree(p)
 	n.mu.Unlock()
 }
 

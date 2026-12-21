@@ -36,6 +36,8 @@ Workers talk to the hub on the channel `control`. The hub publishes on the chann
 - Membership belongs to the connection. When the connection ends, so does its membership, and a new connection
   starts with no topics.
 - A worker may send the next request only after it has read the answer to the last one.
+- Unsubscribing takes effect for events published after the acknowledgment. An event whose publish began earlier
+  may still arrive after it.
 - The hub sends each event once to each live subscriber. A subscriber that has not released its previous event
   refuses the next one, and the hub retries only that subscriber.
 - Delivery is at most once. Plecto reports local acceptance only, so a subscriber that is lost mid-send may miss

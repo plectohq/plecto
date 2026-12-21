@@ -29,9 +29,12 @@ func config() plecto.Config {
 
 // Hub owns topic membership. Membership is by peer generation, so a lost peer's entry can never match a new one.
 type Hub struct {
-	node *plecto.Node
-	mu   sync.Mutex
-	subs map[string]map[uint64]bool
+	node    *plecto.Node
+	mu      sync.Mutex
+	subs    map[string]map[uint64]bool
+	watched map[uint64]bool // peers whose loss is being waited for
+	stopped chan struct{}   // closed when serve ends; err says why
+	err     error
 }
 
 func newHub(ctx context.Context) (*Hub, error) {
@@ -39,7 +42,7 @@ func newHub(ctx context.Context) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &Hub{node: node, subs: map[string]map[uint64]bool{}}
+	h := &Hub{node: node, subs: map[string]map[uint64]bool{}, watched: map[uint64]bool{}, stopped: make(chan struct{})}
 	go h.serve(ctx)
 	return h, nil
 }
@@ -47,9 +50,11 @@ func newHub(ctx context.Context) (*Hub, error) {
 // serve applies subscribe and unsubscribe envelopes and answers each with ["ok", topic] or ["err", reason].
 func (h *Hub) serve(ctx context.Context) {
 	ctl := h.node.Channel("control")
+	defer close(h.stopped)
 	for {
 		d, err := ctl.Receive(ctx)
 		if err != nil {
+			h.err = err // read after stopped closes
 			return
 		}
 		p, parts := d.Peer(), d.Parts()
@@ -62,21 +67,54 @@ func (h *Hub) serve(ctx context.Context) {
 					h.subs[topic] = map[uint64]bool{}
 				}
 				h.subs[topic][p.Generation()] = true
+				if !h.watched[p.Generation()] {
+					h.watched[p.Generation()] = true
+					go h.forget(ctx, p)
+				}
 			} else {
 				delete(h.subs[topic], p.Generation())
+				if len(h.subs[topic]) == 0 {
+					delete(h.subs, topic)
+				}
 			}
 			h.mu.Unlock()
 			reply = []string{"ok", topic}
 		}
 		d.Release()
-		ack, cancel := context.WithTimeout(ctx, 2*time.Second) // a peer that cannot take its ack must not stall the hub
+		// A peer that cannot take its ack must not stall the hub. Its request then fails on its own side.
+		ack, cancel := context.WithTimeout(ctx, 2*time.Second)
 		_, _ = send(ack, ctl, []*plecto.Peer{p}, []byte(reply[0]), []byte(reply[1]))
 		cancel()
 	}
 }
 
+// forget removes a peer from every topic as soon as its connection ends, with no publish needed.
+func (h *Hub) forget(ctx context.Context, p *plecto.Peer) {
+	select {
+	case <-p.Done():
+	case <-ctx.Done():
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.watched, p.Generation())
+	for topic, set := range h.subs {
+		delete(set, p.Generation())
+		if len(set) == 0 {
+			delete(h.subs, topic)
+		}
+	}
+}
+
 // Publish sends body to the live subscribers of topic. It returns the subscribers that did not get it.
+// The subscribers are fixed when Publish starts, so an event already being sent may still reach a worker whose
+// unsubscribe was acknowledged a moment before. Events published after the acknowledgment never do.
 func (h *Hub) Publish(ctx context.Context, topic string, body []byte) ([]*plecto.Peer, error) {
+	select {
+	case <-h.stopped:
+		return nil, fmt.Errorf("hub stopped: %w", h.err)
+	default:
+	}
 	live := map[uint64]*plecto.Peer{}
 	for _, p := range h.node.Peers() {
 		live[p.Generation()] = p
@@ -84,10 +122,8 @@ func (h *Hub) Publish(ctx context.Context, topic string, body []byte) ([]*plecto
 	var to []*plecto.Peer
 	h.mu.Lock()
 	for gen := range h.subs[topic] {
-		if p, ok := live[gen]; ok {
+		if p, ok := live[gen]; ok { // a lost peer is skipped here and removed by forget
 			to = append(to, p)
-		} else {
-			delete(h.subs[topic], gen) // the peer is gone: its membership ends with its connection
 		}
 	}
 	h.mu.Unlock()
@@ -180,8 +216,10 @@ func run(ctx context.Context) (map[string][]string, error) {
 				idle, stop := context.WithTimeout(ctx, 200*time.Millisecond)
 				t, body, d, err := w.next(idle)
 				stop()
-				if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
 					break // nothing more arrived
+				} else if err != nil {
+					return nil, fmt.Errorf("worker %s: %w", name, err)
 				}
 				got[name] = append(got[name], t+": "+body)
 				d.Release()

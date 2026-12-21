@@ -51,13 +51,23 @@ func (f *fixture) subscribe(t *testing.T, worker int, topic string) {
 	}
 }
 
-// take returns the next event a worker receives within d, released, or "" if none arrives.
-func (f *fixture) take(worker int, d time.Duration) string {
+func (f *fixture) topics() int {
+	f.hub.mu.Lock()
+	defer f.hub.mu.Unlock()
+	return len(f.hub.subs)
+}
+
+// take returns the next event a worker receives within d, released, or "" if none arrives in time.
+// Any other failure ends the test.
+func (f *fixture) take(t *testing.T, worker int, d time.Duration) string {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(f.ctx, d)
 	defer cancel()
 	topic, body, dl, err := f.clients[worker].next(ctx)
-	if err != nil {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return ""
+	} else if err != nil {
+		t.Fatalf("worker %d: %v", worker, err)
 	}
 	dl.Release()
 	return topic + ": " + body
@@ -80,7 +90,7 @@ func TestOnlySubscribersReceive(t *testing.T) {
 func TestUnsubscribeStopsDelivery(t *testing.T) {
 	f := newFixture(t, 1)
 	f.subscribe(t, 0, "news")
-	if left, err := f.hub.Publish(f.ctx, "news", []byte("1")); err != nil || len(left) > 0 || f.take(0, 5*time.Second) != "news: 1" {
+	if left, err := f.hub.Publish(f.ctx, "news", []byte("1")); err != nil || len(left) > 0 || f.take(t, 0, 5*time.Second) != "news: 1" {
 		t.Fatalf("subscribed: %d unreached, %v", len(left), err)
 	}
 	if err := f.clients[0].request(f.ctx, "unsub", "news"); err != nil {
@@ -89,8 +99,11 @@ func TestUnsubscribeStopsDelivery(t *testing.T) {
 	if left, err := f.hub.Publish(f.ctx, "news", []byte("2")); err != nil || len(left) > 0 {
 		t.Fatalf("no subscribers is not an error: %d unreached, %v", len(left), err)
 	}
-	if got := f.take(0, 300*time.Millisecond); got != "" {
+	if got := f.take(t, 0, 300*time.Millisecond); got != "" {
 		t.Fatalf("an unsubscribed worker received %q", got)
+	}
+	if n := f.topics(); n != 0 {
+		t.Fatalf("%d empty topics remain after the last unsubscribe", n)
 	}
 }
 
@@ -107,7 +120,7 @@ func TestSlowSubscriberDoesNotBlockOthers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := f.take(1, 5*time.Second); got != "news: 1" {
+	if got := f.take(t, 1, 5*time.Second); got != "news: 1" {
 		t.Fatalf("worker 1 received %q", got)
 	}
 	short, cancel := context.WithTimeout(f.ctx, 300*time.Millisecond)
@@ -116,38 +129,97 @@ func TestSlowSubscriberDoesNotBlockOthers(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || len(left) != 1 || left[0] != f.peers[0] {
 		t.Fatalf("%d unreached, %v; want only the slow subscriber and the deadline", len(left), err)
 	}
-	if got := f.take(1, 5*time.Second); got != "news: 2" {
+	if got := f.take(t, 1, 5*time.Second); got != "news: 2" {
 		t.Fatalf("worker 1 received %q while worker 0 held its event", got)
 	}
 	held.Release()
 	if left, err := send(f.ctx, f.hub.node.Channel("events"), left, []byte("news"), []byte("2")); err != nil || len(left) > 0 {
 		t.Fatalf("retry: %d unreached, %v", len(left), err)
 	}
-	if got := f.take(0, 5*time.Second); got != "news: 2" {
+	if got := f.take(t, 0, 5*time.Second); got != "news: 2" {
 		t.Fatalf("worker 0 received %q after the release", got)
 	}
-	if got := f.take(1, 300*time.Millisecond); got != "" {
+	if got := f.take(t, 1, 300*time.Millisecond); got != "" {
 		t.Fatalf("the retry duplicated a message to worker 1: %q", got)
 	}
 }
 
-// A lost subscriber leaves the topic, without an error, and the others keep receiving.
+// A lost subscriber leaves the topic as soon as its connection ends, with no publish needed, and the others keep
+// receiving. When the last one is lost the topic itself is gone.
 func TestLostSubscriberLeavesTheTopic(t *testing.T) {
 	f := newFixture(t, 2)
 	f.subscribe(t, 0, "news")
 	f.subscribe(t, 1, "news")
 	_ = f.clients[1].conn.Close()
 	<-f.peers[1].Done()
+	f.waitMembers(t, 1)
 	if left, err := f.hub.Publish(f.ctx, "news", []byte("1")); err != nil || len(left) > 0 {
 		t.Fatalf("publish after loss: %d unreached, %v", len(left), err)
 	}
-	if got := f.take(0, 5*time.Second); got != "news: 1" {
+	if got := f.take(t, 0, 5*time.Second); got != "news: 1" {
 		t.Fatalf("the surviving subscriber received %q", got)
 	}
-	f.hub.mu.Lock()
-	defer f.hub.mu.Unlock()
-	if n := len(f.hub.subs["news"]); n != 1 {
-		t.Fatalf("%d members left on the topic, want 1", n)
+	_ = f.clients[0].conn.Close()
+	f.waitMembers(t, 0)
+	if n := f.topics(); n != 0 {
+		t.Fatalf("%d topics remain with no members", n)
+	}
+}
+
+// waitMembers waits for the membership of "news" to reach n; the hub removes lost peers in the background.
+func (f *fixture) waitMembers(t *testing.T, n int) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		f.hub.mu.Lock()
+		got := len(f.hub.subs["news"])
+		f.hub.mu.Unlock()
+		if got == n {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%d members, want %d", got, n)
+		}
+	}
+}
+
+// Once the hub has stopped serving, Publish says so instead of reporting success.
+func TestPublishFailsAfterTheHubStops(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	hub, err := newHub(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.node.Close()
+	stop()
+	<-hub.stopped
+	if left, err := hub.Publish(context.Background(), "news", nil); err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("%d unreached, error %v; want the hub's stop reason", len(left), err)
+	}
+}
+
+// Setting up a worker ends when the context does, even if nobody connects.
+func TestAttachIsBoundedByContext(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	node, err := plecto.NewNode(config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
+	go func() { _, _, err := attach(ctx, ln, node); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("attach succeeded with an ended context")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("attach did not return after its context ended")
 	}
 }
 

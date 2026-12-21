@@ -75,10 +75,39 @@ func (l *lockedLog) Write(p []byte) (int, error) {
 func (l *lockedLog) String() string { l.mu.Lock(); defer l.mu.Unlock(); return l.text.String() }
 
 func TestGeneratedGoNodeLoopback(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		nodeDialsGo bool
+	}{
+		{name: "Go dials Node"},
+		{name: "Node dials Go", nodeDialsGo: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runGeneratedGoNodeLoopback(t, test.nodeDialsGo)
+		})
+	}
+}
+
+func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wasm := filepath.Join("..", "coregen", "core.wasm")
-	child := exec.CommandContext(ctx, "node", "testdata/node_peer.mjs", wasm)
+	args := []string{"testdata/node_peer.mjs", wasm}
+	var listener net.Listener
+	if nodeDialsGo {
+		var err error
+		listener, err = net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen for Node loopback dial: %v", err)
+		}
+		defer func() {
+			if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Errorf("close Go loopback listener: %v", err)
+			}
+		}()
+		args = append(args, "--connect", "127.0.0.1", fmt.Sprint(listener.Addr().(*net.TCPAddr).Port))
+	}
+	child := exec.CommandContext(ctx, "node", args...)
 	stdout, err := child.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -96,21 +125,35 @@ func TestGeneratedGoNodeLoopback(t *testing.T) {
 		}
 	}()
 	reader := bufio.NewReader(stdout)
-	readyLine, err := readBoundedLine(reader, 4096)
-	if err != nil {
-		t.Fatalf("Node child did not report its listener: %v; stderr=%s", err, stderr.String())
-	}
-	var ready peerReady
-	if err := json.Unmarshal([]byte(readyLine), &ready); err != nil {
-		t.Fatalf("invalid Node ready record: %v", err)
-	}
-	if ready.Host != "127.0.0.1" || ready.Port < 1 || ready.Port > 65535 {
-		t.Fatalf("Node listener is not bounded loopback: %#v", ready)
-	}
-
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ready.Host, fmt.Sprint(ready.Port)), time.Second)
-	if err != nil {
-		t.Fatalf("dial Node loopback listener: %v", err)
+	var conn net.Conn
+	if nodeDialsGo {
+		tcpListener, ok := listener.(*net.TCPListener)
+		if !ok {
+			t.Fatal("Go listener is not TCP")
+		}
+		if err := tcpListener.SetDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatalf("set Go listener deadline: %v", err)
+		}
+		conn, err = listener.Accept()
+		if err != nil {
+			t.Fatalf("accept Node loopback dial: %v; stderr=%s", err, stderr.String())
+		}
+	} else {
+		readyLine, err := readBoundedLine(reader, 4096)
+		if err != nil {
+			t.Fatalf("Node child did not report its listener: %v; stderr=%s", err, stderr.String())
+		}
+		var ready peerReady
+		if err := json.Unmarshal([]byte(readyLine), &ready); err != nil {
+			t.Fatalf("invalid Node ready record: %v", err)
+		}
+		if ready.Host != "127.0.0.1" || ready.Port < 1 || ready.Port > 65535 {
+			t.Fatalf("Node listener is not bounded loopback: %#v", ready)
+		}
+		conn, err = net.DialTimeout("tcp", net.JoinHostPort(ready.Host, fmt.Sprint(ready.Port)), time.Second)
+		if err != nil {
+			t.Fatalf("dial Node loopback listener: %v", err)
+		}
 	}
 	if !conn.LocalAddr().(*net.TCPAddr).IP.IsLoopback() || !conn.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() {
 		_ = conn.Close()

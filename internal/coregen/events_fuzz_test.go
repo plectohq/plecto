@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,8 +15,9 @@ import (
 )
 
 // These tests drive the generated core through Xinit and Xstep only, as a host would. Each fuzz input picks a
-// configuration and a stream of event batches. Two fresh modules receive the same batches and must agree, and
-// every step must keep the ABI's promises about its return value, its action records and the memory it does not own.
+// configuration and a stream of event batches. Every step must keep the ABI's promises about its return value, its
+// action records and the memory the host owns between regions. Two fresh modules receive the same batches, and
+// their agreement checks determinism only: it says nothing about whether the answers are right.
 
 var le = binary.LittleEndian
 
@@ -29,32 +31,38 @@ type action struct {
 	meta     []byte
 }
 
-// recordFields maps the schema's field names to record offsets, and legalFields lists each event kind's fields.
-var recordFields = map[string]int{"kind": abi.RecordKind, "flags": abi.RecordFlags, "operation_id": abi.RecordOperationID,
-	"connection_slot": abi.RecordConnectionSlot, "generation": abi.RecordGeneration,
-	"local_channel_id": abi.RecordLocalChannelID, "metadata_offset": abi.RecordMetadataOffset,
-	"metadata_bytes": abi.RecordMetadataBytes}
+var (
+	schemaOnce  sync.Once
+	schemaLegal map[uint32][]string // each event kind's legal record fields, from the ABI schema
+	schemaErr   error
+)
 
 func legalFields(t testing.TB) map[uint32][]string {
 	t.Helper()
-	raw, err := os.ReadFile("../../abi/revision1.json")
-	if err != nil {
-		t.Fatal(err)
+	schemaOnce.Do(func() {
+		raw, err := os.ReadFile("../../abi/revision1.json")
+		if err != nil {
+			schemaErr = err
+			return
+		}
+		var schema struct {
+			Events []struct {
+				ID     uint32   `json:"id"`
+				Fields []string `json:"record_fields"`
+			} `json:"events"`
+		}
+		if schemaErr = json.Unmarshal(raw, &schema); schemaErr != nil {
+			return
+		}
+		schemaLegal = map[uint32][]string{}
+		for _, e := range schema.Events {
+			schemaLegal[e.ID] = e.Fields
+		}
+	})
+	if schemaErr != nil {
+		t.Fatal(schemaErr)
 	}
-	var schema struct {
-		Events []struct {
-			ID     uint32   `json:"id"`
-			Fields []string `json:"record_fields"`
-		} `json:"events"`
-	}
-	if err := json.Unmarshal(raw, &schema); err != nil {
-		t.Fatal(err)
-	}
-	legal := map[uint32][]string{}
-	for _, e := range schema.Events {
-		legal[e.ID] = e.Fields
-	}
-	return legal
+	return schemaLegal
 }
 
 type channelConfig struct {
@@ -317,6 +325,8 @@ func seed(cfg byte, batches ...[]ev) []byte {
 func FuzzCoreEvents(f *testing.F) {
 	hello, _ := wire.HelloFrame().AppendTo(nil)
 	attach := ev{kind: abi.EventAttach, gen: 1}
+	// The seeds reach ATTACH, the HELLO exchange, close, a timer and a submit_send event. None carries a valid DECLARE,
+	// READY or DATA, so those paths are reached only by mutation.
 	f.Add(seed(0, []ev{attach}))
 	// The first real case, as the replay does it: ATTACH, then the HELLO header and body the core asked to read.
 	f.Add(seed(0, []ev{attach}, []ev{{kind: abi.EventMetadataRead, gen: 1, meta: hello[:12]}},

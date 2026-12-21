@@ -1,6 +1,21 @@
 #!/bin/bash
 set -eu
 
+# Every driver run is bounded so that a hung runner fails the job quickly instead of waiting for the CI limit.
+# The whole script takes about 12 to 15 s locally. Override the per-run limit in seconds with PLECTO_REPLAY_TIMEOUT.
+run_timeout=${PLECTO_REPLAY_TIMEOUT:-120}
+# The V8 comparison below runs two driver processes per scenario, so it also has a total budget in seconds.
+total_budget=${PLECTO_REPLAY_BUDGET:-300}
+# A limit of 0 would disable `timeout`, so both limits must be positive whole numbers.
+for limit in "$run_timeout" "$total_budget"; do
+  if ! [[ $limit =~ ^[1-9][0-9]*$ ]]; then
+    echo "replay limits must be positive whole seconds, got '$limit'" >&2
+    exit 2
+  fi
+done
+# The number of scenarios in replay.go. Update it in the same change that adds or retires a scenario.
+expected_scenarios=97
+
 project=$(realpath -e -- "${1:?source repository required}")
 scratch=$(realpath -e -- "${2:?scratch directory required}")
 
@@ -22,5 +37,46 @@ cp "$project/internal/wire/frame.go" "$scratch/internal/wire/frame.go"
 cp "$project/internal/buffer/ledger.go" "$scratch/internal/buffer/ledger.go"
 cp "$project/abi/testdata/replay.go" "$scratch/replay.go"
 for variant in plain sanitized; do
-  go -C "$scratch" run replay.go "$scratch/native-replay-$variant"
+  timeout "$run_timeout" go -C "$scratch" run replay.go "$scratch/native-replay-$variant"
 done
+
+# The same scenarios run again against the generated core in Node (V8), and each scenario's normalized trace must
+# match the native one byte for byte. replay.go stays the driver. Only the process it drives changes.
+node_runner="$scratch/node-runner"
+printf '#!/bin/bash\nexec node %q %q\n' "$project/abi/testdata/replay.mjs" "$project/internal/coregen/core.wasm" >"$node_runner"
+chmod +x "$node_runner"
+timeout "$run_timeout" go -C "$scratch" build -o "$scratch/replay-driver" replay.go
+list="$scratch/scenarios.txt"
+PLECTO_REPLAY_LIST=1 timeout "$run_timeout" "$scratch/replay-driver" "$scratch/native-replay-plain" >"$list"
+listed=$(wc -l <"$list")
+if [ "$listed" -ne "$expected_scenarios" ]; then
+  echo "replay.go lists $listed scenarios, expected $expected_scenarios; update expected_scenarios in $0" >&2
+  exit 1
+fi
+# Runs one driver process under the smaller of the per-run limit and the time left in the total budget.
+bounded() {
+  local left=$((total_budget - SECONDS))
+  if [ "$left" -le 0 ]; then
+    echo "V8 comparison exceeded its ${total_budget} s total budget after $count scenarios" >&2
+    exit 1
+  fi
+  timeout "$((left < run_timeout ? left : run_timeout))" "$@"
+}
+count=0
+SECONDS=0
+while IFS= read -r name; do
+  PLECTO_REPLAY_ONLY="$name" PLECTO_REPLAY_TRACE_OUT="$scratch/trace-native.json" \
+    bounded "$scratch/replay-driver" "$scratch/native-replay-plain" >/dev/null
+  PLECTO_REPLAY_ONLY="$name" PLECTO_REPLAY_TRACE_OUT="$scratch/trace-node.json" \
+    bounded "$scratch/replay-driver" "$node_runner" >/dev/null
+  if ! cmp -s "$scratch/trace-native.json" "$scratch/trace-node.json"; then
+    echo "FAIL native and V8 traces differ: $name" >&2
+    exit 1
+  fi
+  count=$((count + 1))
+done <"$list"
+if [ "$count" -ne "$expected_scenarios" ]; then
+  echo "compared $count scenarios, expected $expected_scenarios" >&2
+  exit 1
+fi
+echo "V8 traces match native for $count scenarios"

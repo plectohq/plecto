@@ -230,6 +230,12 @@ func main() {
 		{name: "wrong generation", abiOffset: abi.RecordGeneration, abiValue: generation + 1},
 		{name: "out-of-range offset", abiOffset: abi.RecordMetadataOffset, abiValue: 0xffffffff},
 	}
+	if os.Getenv("PLECTO_REPLAY_LIST") != "" {
+		for _, test := range scenarios {
+			fmt.Println(test.name)
+		}
+		return
+	}
 	replayOnly := os.Getenv("PLECTO_REPLAY_ONLY")
 	tracePath := os.Getenv("PLECTO_REPLAY_TRACE_OUT")
 	if tracePath != "" && replayOnly == "" {

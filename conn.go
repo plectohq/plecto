@@ -427,8 +427,12 @@ type Delivery struct {
 	c     *Conn
 	op    uint32
 	parts [][]byte
+	peer  *Peer // set for deliveries that came through a Node
 	once  sync.Once
 }
+
+// Peer returns the peer that sent the message, or nil for a delivery received directly from a Conn.
+func (d *Delivery) Peer() *Peer { return d.peer }
 
 // Parts returns the message parts in order, with their original boundaries. The slices are
 // valid until Release and must not be modified.

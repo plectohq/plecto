@@ -26,6 +26,9 @@ var (
 	ErrProtocol = errors.New("plecto: protocol violation")
 	// ErrTimeout reports that the peer missed a negotiation or message assembly deadline.
 	ErrTimeout = errors.New("plecto: peer timed out")
+	// ErrOverloaded reports that too many sends are already waiting for send budget on the channel
+	// (64 per channel). The caller should back off or retry later; nothing was queued.
+	ErrOverloaded = errors.New("plecto: too many sends waiting on this channel")
 	// ErrMessageTooLarge reports a message the peer's declared limits can never accept.
 	ErrMessageTooLarge = errors.New("plecto: message exceeds a peer limit")
 )
@@ -183,6 +186,11 @@ func (c *Conn) Receive(ctx context.Context) (*Delivery, error) { return c.chans[
 // message is accepted, Send returns ctx's error and nothing is sent. Accepted bytes cannot
 // be retracted, so if ctx ends afterwards Send still returns ctx's error and the message is
 // still written.
+//
+// Send waits for send budget when the connection already holds as many outbound copies as its
+// budget allows. At most 64 callers wait per channel; beyond that Send returns ErrOverloaded at
+// once. The budget bounds what the library stores for waiting callers, not the goroutines the
+// callers themselves create.
 func (ch *Channel) Send(ctx context.Context, parts ...[]byte) error {
 	c := ch.c
 	total, err := sendSize(parts, c.cfg.MaxSendMessageBytes)
@@ -357,7 +365,7 @@ func (cfg Config) withDefaults() (Config, []ChannelConfig, error) {
 	if reserved > uint64(cfg.SendBufferBytes) {
 		return cfg, nil, errors.New("plecto: channel send reserves exceed SendBufferBytes")
 	}
-	if slots > receiveSlots {
+	if len(all) > receiveSlots || slots > receiveSlots { // each channel has a window of at least one message
 		return cfg, nil, errors.New("plecto: channel windows exceed the 32 inbound message slots")
 	}
 	return cfg, all, nil

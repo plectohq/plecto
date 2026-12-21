@@ -45,16 +45,62 @@ func TestBudgetBoundsSmallCharges(t *testing.T) {
 	}
 }
 
-// Send must charge empty messages too: while the peer grants no credit, the sends that fit
-// the budget are parked and the rest wait without allocating a request.
+// A saturated channel keeps at most maxSendWaiters waiters and refuses the rest at once.
+func TestBudgetWaiterLimit(t *testing.T) {
+	const reserve = 2 * sendOverhead
+	b := newBudget(2*reserve, []uint64{reserve, reserve}) // no shared pool
+	if err := b.acquire(context.Background(), nil, 0, reserve); err != nil {
+		t.Fatal(err) // channel 0 is now full
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const callers = 100
+	results := make(chan error, callers)
+	for range callers {
+		go func() { results <- b.acquire(ctx, nil, 0, sendOverhead) }()
+	}
+	for range callers - maxSendWaiters { // the excess is refused at once
+		select {
+		case err := <-results:
+			if err != ErrOverloaded {
+				t.Fatalf("got %v, want ErrOverloaded", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("excess callers were not refused")
+		}
+	}
+	b.mu.Lock()
+	waiting, counted := len(b.waiters), b.nwait[0]
+	b.mu.Unlock()
+	if waiting != maxSendWaiters || counted != maxSendWaiters {
+		t.Fatalf("%d waiters (%d counted), want %d", waiting, counted, maxSendWaiters)
+	}
+	// The other channel is unaffected.
+	if err := b.acquire(ctx, nil, 1, reserve); err != nil {
+		t.Fatalf("channel 1 blocked by channel 0 waiters: %v", err)
+	}
+	cancel()
+	for range maxSendWaiters {
+		if err := <-results; err != context.Canceled {
+			t.Fatalf("got %v, want context.Canceled", err)
+		}
+	}
+	b.release(0, reserve)
+	b.release(1, reserve)
+	if b.pool != 0 || b.used[0] != 0 || b.used[1] != 0 || len(b.waiters) != 0 || b.nwait[0] != 0 {
+		t.Fatalf("budget not restored: used=%v waiters=%d nwait=%v", b.used, len(b.waiters), b.nwait)
+	}
+}
+
+// Send must charge empty messages: with a 1 KiB message limit the preview channel holds four
+// parked empty sends (2 KiB reserve plus 2 KiB pool) and 64 wait.
 func TestSendChargesEmptyMessages(t *testing.T) {
-	const mib = 1 << 20
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	chans := []ChannelConfig{{Name: "preview", WindowBytes: mib, WindowMessages: 1}}
+	chans := []ChannelConfig{{Name: "preview", WindowBytes: 1 << 20, WindowMessages: 1}}
 	peer := make(chan *Conn, 1)
 	go func() {
 		nc, err := ln.Accept()
@@ -69,7 +115,8 @@ func TestSendChargesEmptyMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := NewConn(context.Background(), nc, Config{Channel: "control", SendBufferBytes: 4 * mib, Channels: chans})
+	a, err := NewConn(context.Background(), nc, Config{Channel: "control", MaxSendMessageBytes: 1024,
+		SendBufferBytes: 6 * 1024, Channels: chans})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,19 +136,16 @@ func TestSendChargesEmptyMessages(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	for range 5000 {
+	for range 100 {
 		go func() { _ = preview.Send(ctx, []byte{}) }()
 	}
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 
 	bud := a.sendBudget
 	bud.mu.Lock()
 	defer bud.mu.Unlock()
-	limit := bud.reserve[1] + (4*mib - bud.reserve[0] - bud.reserve[1])
-	if bud.used[1] == 0 || bud.used[1] > limit {
-		t.Fatalf("preview holds %d bytes, want between 1 and %d", bud.used[1], limit)
-	}
-	if held := bud.used[1] / sendOverhead; held > 3100 || len(bud.waiters) < 5000-3100-200 {
-		t.Fatalf("%d empty sends hold budget and %d wait, want about 3,000 and the rest", held, len(bud.waiters))
+	if bud.used[1] != 4*sendOverhead || bud.nwait[1] != maxSendWaiters {
+		t.Fatalf("preview holds %d bytes with %d waiting, want %d and %d",
+			bud.used[1], bud.nwait[1], 4*sendOverhead, maxSendWaiters)
 	}
 }

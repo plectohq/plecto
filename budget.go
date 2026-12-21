@@ -9,13 +9,21 @@ import (
 // that only it may use first, and every channel may also draw from one shared pool, so a
 // channel with blocked senders can never take the bytes another channel needs for one
 // message. The reserves and the pool add up to the connection's total.
+//
+// Callers that cannot be served at once wait, but at most maxSendWaiters per channel, so the
+// bookkeeping for waiting callers is finite: a Conn has at most 32 channels (their inbound
+// windows share 32 message slots), which makes 32 times maxSendWaiters waiters in all.
 type budget struct {
 	mu      sync.Mutex
 	pool    uint64   // bytes left in the shared pool
 	used    []uint64 // bytes held per channel
 	reserve []uint64 // bytes per channel that never come from the pool
+	nwait   []int    // waiters per channel
 	waiters []*waiter
 }
+
+// maxSendWaiters is how many callers may wait for budget on one channel.
+const maxSendWaiters = 64
 
 type waiter struct {
 	ch      int
@@ -29,7 +37,7 @@ func newBudget(total uint64, reserve []uint64) *budget {
 	for _, r := range reserve {
 		pool -= r
 	}
-	return &budget{pool: pool, used: make([]uint64, len(reserve)), reserve: reserve}
+	return &budget{pool: pool, used: make([]uint64, len(reserve)), reserve: reserve, nwait: make([]int, len(reserve))}
 }
 
 // over is the part of a channel's holding that is drawn from the pool.
@@ -53,14 +61,20 @@ func (b *budget) tryTake(ch int, n uint64) bool {
 
 // acquire waits until n bytes are available for ch, ctx ends, or done closes. Waiters of one
 // channel are served in order; a waiter that does not fit does not hold up other channels.
+// When maxSendWaiters callers already wait on ch it returns ErrOverloaded without allocating.
 func (b *budget) acquire(ctx context.Context, done <-chan struct{}, ch int, n uint64) error {
 	b.mu.Lock()
-	if !b.hasWaiter(ch) && b.tryTake(ch, n) {
+	if b.nwait[ch] == 0 && b.tryTake(ch, n) {
 		b.mu.Unlock()
 		return nil
 	}
+	if b.nwait[ch] >= maxSendWaiters {
+		b.mu.Unlock()
+		return ErrOverloaded
+	}
 	w := &waiter{ch: ch, n: n, ready: make(chan struct{})}
 	b.waiters = append(b.waiters, w)
+	b.nwait[ch]++
 	b.mu.Unlock()
 
 	var err error
@@ -81,20 +95,12 @@ func (b *budget) acquire(ctx context.Context, done <-chan struct{}, ch int, n ui
 	for i, x := range b.waiters {
 		if x == w {
 			b.waiters = append(b.waiters[:i:i], b.waiters[i+1:]...)
+			b.nwait[ch]--
 			break
 		}
 	}
 	b.grant() // our departure may unblock a later waiter of the same channel
 	return err
-}
-
-func (b *budget) hasWaiter(ch int) bool {
-	for _, w := range b.waiters {
-		if w.ch == ch {
-			return true
-		}
-	}
-	return false
 }
 
 // release returns n bytes held by ch and wakes the waiters that now fit.
@@ -118,6 +124,7 @@ func (b *budget) grant() {
 	for _, w := range b.waiters {
 		if _, stuck := blocked[w.ch]; !stuck && b.tryTake(w.ch, w.n) {
 			w.granted = true
+			b.nwait[w.ch]--
 			close(w.ready)
 			continue
 		}

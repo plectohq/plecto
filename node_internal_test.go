@@ -595,3 +595,58 @@ func TestNodeTrySendCancelAfterHandoffRefundsEverything(t *testing.T) {
 	}
 	nodeBudgetsZero(t, p0, p1)
 }
+
+// One recipient accepts and the context ends before the next: the accepted request keeps the shared copy
+// charged (one reference, bytes plus overhead) until its write finishes, and then everything is refunded.
+func TestNodeTrySendCancelAfterAcceptKeepsCopyUntilRelease(t *testing.T) {
+	cfg := Config{Channel: "control"}
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	var freed atomic.Int32
+	n.onFree = func() { freed.Add(1) }
+	base := pinnedBytes.Load()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	bg, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	p0, w0, bc0 := attachBlockable(t, bg, n, ln, cfg)
+	p1, _, _ := attachBlockable(t, bg, n, ln, cfg)
+	close(bc0.block) // peer 0's write blocks, so its accepted request keeps the copy
+	msg := []byte("kept until written")
+	// Err calls that stay nil: the pre-loop check, peer 0's own check and the owner's check; peer 1's is canceled.
+	ctx := &cancelCtx{Context: bg, nils: 3}
+	got, err := n.Channel("control").TrySend(ctx, []*Peer{p0, p1}, msg)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v, want context.Canceled", err)
+	}
+	if len(got) != 2 || got[0] != SendAccepted || got[1] != SendCanceled {
+		t.Fatalf("statuses %v, want accepted then canceled", got)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if b, r := n.pin.bytes.used.Load(), n.pin.refs.used.Load(); b != int64(len(msg))+payloadOverhead || r != 1 {
+		t.Fatalf("while peer 0 holds the copy: %d bytes and %d references charged, want %d and 1",
+			b, r, int64(len(msg))+payloadOverhead)
+	}
+	if freed.Load() != 0 || pinnedBytes.Load() != base+int64(len(msg)) {
+		t.Fatalf("copy freed early: freed %d, pinned %d", freed.Load(), pinnedBytes.Load()-base)
+	}
+	close(bc0.release)
+	d, err := w0.Receive(bg)
+	if err != nil || !bytes.Equal(d.Parts()[0], msg) {
+		t.Fatalf("peer 0 did not get the intact message: %v", err)
+	}
+	d.Release()
+	accountsZero(t, n)
+	waitFor(t, "the copy to be freed", func() bool { return freed.Load() >= 1 })
+	time.Sleep(50 * time.Millisecond)
+	if freed.Load() != 1 || pinnedBytes.Load() != base {
+		t.Fatalf("freed %d copies, %d bytes still pinned; want 1 and 0", freed.Load(), pinnedBytes.Load()-base)
+	}
+	nodeBudgetsZero(t, p0, p1)
+}

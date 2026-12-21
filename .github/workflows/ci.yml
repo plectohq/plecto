@@ -34,7 +34,7 @@ jobs:
           51ad63483a9a6e789a4cc542697224c3a7492272f46a95fb7995708162c78b0d  internal/coregen/core.go
           EOF
       - name: Run tests
-        run: go test ./...
+        run: go test -race ./...
       - name: Run native ABI replay
         shell: bash
         run: |

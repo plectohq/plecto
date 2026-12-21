@@ -97,21 +97,44 @@ type payload struct {
 	buf     []byte
 	lengths []uint32
 	refs    atomic.Int32
+	pin     *pinBudget
 	onFree  func() // test hook
 }
 
+// pinBudget caps the physical bytes of payload copies that a group of recipients (a Node) keeps
+// alive, however many recipients share each copy. It limits admission: take fails rather than waits.
+type pinBudget struct {
+	used  atomic.Int64
+	limit int64
+}
+
+func (b *pinBudget) take(n int64) bool {
+	if b.used.Add(n) > b.limit {
+		b.used.Add(-n)
+		return false
+	}
+	return true
+}
+
 // payloadSrc builds a message's payload the first time a recipient needs it, so a refusal before
-// that copies nothing. It holds a reference until release.
+// that copies nothing. It holds a reference until release. One goroutine uses a payloadSrc: the
+// caller's; recipients' owner goroutines only ever see the *payload, through its atomic count.
 type payloadSrc struct {
 	parts  [][]byte
 	total  uint64
 	pl     *payload
+	pin    *pinBudget // optional cap on physical bytes
 	onFree func()
 }
 
+// get returns the shared copy, building it first if needed. It returns nil, without copying, when
+// the pin budget has no room for it.
 func (s *payloadSrc) get() *payload {
 	if s.pl == nil {
-		p := &payload{buf: make([]byte, 0, s.total), lengths: make([]uint32, len(s.parts)), onFree: s.onFree}
+		if s.pin != nil && !s.pin.take(int64(s.total)) {
+			return nil
+		}
+		p := &payload{buf: make([]byte, 0, s.total), lengths: make([]uint32, len(s.parts)), pin: s.pin, onFree: s.onFree}
 		for i, part := range s.parts {
 			p.buf = append(p.buf, part...)
 			p.lengths[i] = uint32(len(part))
@@ -132,6 +155,9 @@ func (s *payloadSrc) release() {
 func (p *payload) unref() {
 	if p.refs.Add(-1) == 0 {
 		pinnedBytes.Add(-int64(len(p.buf)))
+		if p.pin != nil {
+			p.pin.used.Add(-int64(len(p.buf)))
+		}
 		p.buf, p.lengths = nil, nil
 		if p.onFree != nil {
 			p.onFree()

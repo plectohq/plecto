@@ -319,7 +319,12 @@ func (ch *Channel) trySend(ctx context.Context, src *payloadSrc) (SendStatus, er
 	if !c.sendBudget.tryAcquire(int(ch.id-1), src.total+sendOverhead) {
 		return SendWouldBlock, nil
 	}
-	req := newSendReq(ctx, src.get(), int(ch.id-1))
+	pl := src.get()
+	if pl == nil { // the recipients' shared copies already fill the pin budget
+		c.sendBudget.release(int(ch.id-1), src.total+sendOverhead)
+		return SendWouldBlock, nil
+	}
+	req := newSendReq(ctx, pl, int(ch.id-1))
 	req.admitted = make(chan struct{})
 	if st := c.refusal(); st == SendUnavailable {
 		c.uncharge(req)

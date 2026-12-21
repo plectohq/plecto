@@ -19,6 +19,17 @@ const nodeQueue = 4
 // to MaxPeers times that). MaxPeers bounds the number of peers.
 var maxNodeInboundBytes uint64 = 256 << 20
 
+// maxNodePinnedBytes caps the physical bytes of message copies that NodeChannel.TrySend keeps
+// alive at once, counting each shared copy once. A send that would exceed it gets SendWouldBlock
+// without being copied. Per-peer send budgets still charge every recipient the full size, so the
+// pinned bytes can never exceed their sum either. Request bookkeeping (at most 64 length words per
+// copy and one small struct per recipient) is not counted; the 1 KiB charged to a peer's budget for
+// every send stands for it. References per copy are at most one per recipient plus the caller's.
+var maxNodePinnedBytes int64 = 256 << 20
+
+// ErrForeignPeer reports a nil Peer, or one that belongs to another Node, in a recipient set.
+var ErrForeignPeer = errors.New("plecto: peer does not belong to this Node")
+
 // ErrTooManyPeers reports that Attach would exceed MaxPeers or the Node's inbound byte limit.
 var ErrTooManyPeers = errors.New("plecto: too many peers")
 
@@ -29,6 +40,9 @@ type Node struct {
 	names    []string
 	queues   map[string]chan *Delivery
 	maxPeers int
+	maxSend  uint32 // largest message TrySend accepts
+	pin      *pinBudget
+	onFree   func() // test hook: called when a payload built by NodeChannel.TrySend is freed
 	perPeer  uint64 // inbound payload bytes one peer reserves
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -75,11 +89,11 @@ func (n *Node) maybeFree(p *Peer) {
 // NewNode checks cfg once; every attached connection then uses it. Do not call Receive on the
 // channels of a Peer: the Node receives on them and hands messages out through Node.Channel.
 func NewNode(cfg Config) (*Node, error) {
-	_, chans, err := cfg.withDefaults()
+	full, chans, err := cfg.withDefaults()
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: cfg, maxPeers: cfg.MaxPeers, queues: make(map[string]chan *Delivery), closed: make(chan struct{})}
+	n := &Node{cfg: cfg, maxSend: full.MaxSendMessageBytes, maxPeers: cfg.MaxPeers, queues: make(map[string]chan *Delivery), closed: make(chan struct{})}
 	if n.maxPeers == 0 {
 		n.maxPeers = 32
 	}
@@ -94,6 +108,7 @@ func NewNode(cfg Config) (*Node, error) {
 	if n.perPeer > maxNodeInboundBytes {
 		return nil, errors.New("plecto: one peer's receive windows exceed the Node's inbound limit")
 	}
+	n.pin = &pinBudget{limit: maxNodePinnedBytes}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	return n, nil
 }
@@ -216,6 +231,8 @@ func (n *Node) Peers() []*Peer {
 
 // NodeChannel receives the messages of one channel from all peers.
 type NodeChannel struct {
+	n      *Node
+	name   string
 	q      chan *Delivery
 	closed <-chan struct{}
 }
@@ -223,7 +240,7 @@ type NodeChannel struct {
 // Channel returns the named channel, or nil if the manifest did not declare it.
 func (n *Node) Channel(name string) *NodeChannel {
 	if q, ok := n.queues[name]; ok {
-		return &NodeChannel{q: q, closed: n.closed}
+		return &NodeChannel{n: n, name: name, q: q, closed: n.closed}
 	}
 	return nil
 }
@@ -241,6 +258,56 @@ func (c *NodeChannel) Receive(ctx context.Context) (*Delivery, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// TrySend makes one nonblocking attempt to send one message to each peer in to. It returns one
+// SendStatus per distinct peer, in the order of first appearance, with the meaning given for
+// Channel.TrySend; a refusal for one peer never undoes an acceptance for another, and a peer that
+// was lost since the caller took its snapshot gets SendUnavailable. Before anything is sent it
+// returns ErrForeignPeer for a nil peer or one from another Node, ErrTooManyPeers when to is
+// longer than the Node's MaxPeers, and an error for a message that is not 1 to 64 parts or a
+// context that has ended; an empty to succeeds and sends nothing. A message over the send limit
+// gets SendTooLarge for every peer. The message is copied once, on the first peer that has room,
+// and every accepting peer holds a reference to that one immutable copy until its own send
+// completes, so memory is one copy, while each peer's send budget is charged the full size.
+// The work is at most len(to) nonblocking attempts and no goroutines.
+func (c *NodeChannel) TrySend(ctx context.Context, to []*Peer, parts ...[]byte) ([]SendStatus, error) {
+	n := c.n
+	if len(to) > n.maxPeers {
+		return nil, ErrTooManyPeers
+	}
+	seen := make(map[*Peer]bool, len(to))
+	uniq := make([]*Peer, 0, len(to))
+	for _, p := range to {
+		if p == nil || p.n != n {
+			return nil, ErrForeignPeer
+		}
+		if !seen[p] {
+			seen[p] = true
+			uniq = append(uniq, p)
+		}
+	}
+	total, err := sendSize(parts, n.maxSend)
+	tooLarge := errors.Is(err, ErrMessageTooLarge)
+	if err != nil && !tooLarge {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]SendStatus, 0, len(uniq))
+	src := &payloadSrc{parts: parts, total: total, pin: n.pin, onFree: n.onFree}
+	defer src.release()
+	for _, p := range uniq {
+		st := SendTooLarge
+		if !tooLarge {
+			if st, err = p.conn.Channel(c.name).trySend(ctx, src); err != nil {
+				return out, err // the context ended part way; out holds the peers already tried
+			}
+		}
+		out = append(out, st)
+	}
+	return out, nil
 }
 
 // Close closes every peer, ends all Receive calls with ErrClosed and releases queued messages.

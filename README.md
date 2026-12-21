@@ -4,20 +4,32 @@ Plecto is a brokerless peer messaging library. Its Go API sends and receives mul
 `net.Conn`. The caller owns connection setup and peer authorization.
 
 ```go
-conn, err := plecto.NewConn(ctx, netConn, plecto.Config{Channel: "control"})
-if err != nil {
-	return err
-}
-defer conn.Close()
+package main
 
-if err := conn.Send(ctx, []byte("hello")); err != nil {
-	return err
+import (
+	"context"
+	"net"
+
+	"github.com/plectohq/plecto"
+)
+
+func exchange(ctx context.Context, netConn net.Conn) error {
+	conn, err := plecto.NewConn(ctx, netConn, plecto.Config{Channel: "control"})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if err := conn.Send(ctx, []byte("hello")); err != nil {
+		return err
+	}
+	delivery, err := conn.Receive(ctx)
+	if err != nil {
+		return err
+	}
+	defer delivery.Release()
+	return nil
 }
-delivery, err := conn.Receive(ctx)
-if err != nil {
-	return err
-}
-defer delivery.Release()
 ```
 
 See [`examples/controller`](examples/controller) for a runnable controller and worker example, and

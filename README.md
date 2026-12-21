@@ -1,25 +1,11 @@
 # Plecto
 
-Plecto is a brokerless peer messaging library. A `Node` accepts caller-authorized peers, routes messages by channel,
-and sends to selected peers. The caller supplies a `net.Conn` for each attachment.
+Plecto is a brokerless peer messaging library. A `Node` manages attached `Peer` connections and routes messages by
+channel. The caller supplies and authorizes a `net.Conn` for each attachment. `NodeChannel.TrySend` reports whether
+the message was accepted for sending; acceptance does not mean the peer received it.
 
-```go
-node, err := plecto.NewNode(plecto.Config{Channels: []plecto.ChannelConfig{{Name: "control"}}})
-if err != nil {
-	return err
-}
-defer node.Close()
-
-peer, err := node.Attach(ctx, netConn)
-if err != nil {
-	return err
-}
-_ = peer
-```
-
-For a single connection without Node peer routing, use `NewConn`. The controller and worker example is in
-[`examples/controller`](examples/controller). See [`docs/wire-0.1.md`](docs/wire-0.1.md) for the experimental wire
-protocol.
+See [`examples/controller`](examples/controller) for runnable Node and Peer code, and
+[`docs/wire-0.1.md`](docs/wire-0.1.md) for the experimental wire protocol.
 
 Run the tests with:
 

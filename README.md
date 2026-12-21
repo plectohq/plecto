@@ -1,38 +1,10 @@
 # Plecto
 
-Plecto is a brokerless peer messaging library. Its Go API sends and receives multipart messages over a caller-provided
-`net.Conn`. The caller owns connection setup and peer authorization.
+Plecto is a brokerless peer messaging library. A `Node` manages attached `Peer` connections and routes messages by
+channel. The caller supplies and authorizes a `net.Conn` for each attachment. `NodeChannel.TrySend` reports whether
+the message was accepted for sending; acceptance does not mean the peer received it.
 
-```go
-package main
-
-import (
-	"context"
-	"net"
-
-	"github.com/plectohq/plecto"
-)
-
-func exchange(ctx context.Context, netConn net.Conn) error {
-	conn, err := plecto.NewConn(ctx, netConn, plecto.Config{Channel: "control"})
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	if err := conn.Send(ctx, []byte("hello")); err != nil {
-		return err
-	}
-	delivery, err := conn.Receive(ctx)
-	if err != nil {
-		return err
-	}
-	defer delivery.Release()
-	return nil
-}
-```
-
-See [`examples/controller`](examples/controller) for a runnable controller and worker example, and
+See [`examples/controller`](examples/controller) for runnable Node and Peer code, and
 [`docs/wire-0.1.md`](docs/wire-0.1.md) for the experimental wire protocol.
 
 Run the tests with:

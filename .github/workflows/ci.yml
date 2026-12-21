@@ -29,3 +29,23 @@ jobs:
           node-version: 22
       - name: Run tests
         run: go test ./...
+      - name: Run native ABI replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_temp="$(realpath -e -- "$RUNNER_TEMP")"
+          scratch="$(mktemp -d "$runner_temp/plecto-abi-replay.XXXXXX")"
+          scratch="$(realpath -e -- "$scratch")"
+          case "$scratch" in
+            "$runner_temp"/plecto-abi-replay.*) ;;
+            *) echo "scratch directory is outside the runner temporary directory" >&2; exit 1 ;;
+          esac
+          if [[ -z "$scratch" || "$scratch" == / || "$scratch" == "$HOME" || "$scratch" == "$GITHUB_WORKSPACE" ]]; then
+            echo "refusing unsafe scratch directory" >&2
+            exit 1
+          fi
+          case "$GITHUB_WORKSPACE/" in
+            "$scratch/"*) echo "scratch directory contains the source checkout" >&2; exit 1 ;;
+          esac
+          trap 'rm -rf -- "$scratch"' EXIT
+          bash abi/testdata/run-replay "$GITHUB_WORKSPACE" "$scratch"

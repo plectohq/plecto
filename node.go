@@ -119,7 +119,7 @@ func NewNode(cfg Config) (*Node, error) {
 	if n.perPeer > maxNodeInboundBytes {
 		return nil, errors.New("plecto: one peer's receive windows exceed the Node's inbound limit")
 	}
-	n.pin = &pinBudget{bytes: gauge{limit: maxNodePinnedBytes}, refs: gauge{limit: maxNodePinnedRefs}}
+	n.pin = &pinBudget{maxBytes: maxNodePinnedBytes, maxRefs: maxNodePinnedRefs}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	return n, nil
 }
@@ -366,7 +366,6 @@ func (c *NodeChannel) Writable(to []*Peer) (func(ctx context.Context) error, err
 		cs := append([]reflect.SelectCase{recvCase(ctx.Done())}, cases[1:]...)
 		mu.Unlock()
 		i, _, _ := reflect.Select(cs)
-		println("WOKE", i)
 		if i == 0 {
 			return ctx.Err()
 		}

@@ -348,7 +348,7 @@ func blockedNode(t *testing.T, peers int) (*Node, []*Peer, []*blockConn, *atomic
 
 func accountsZero(t *testing.T, n *Node) {
 	t.Helper()
-	waitFor(t, "the pin budget to drain", func() bool { return n.pin.bytes.used.Load() == 0 && n.pin.refs.used.Load() == 0 })
+	waitFor(t, "the pin budget to drain", func() bool { b, r := n.pin.used(); return b == 0 && r == 0 })
 }
 
 // The reference cap refuses recipients without a copy per refusal, and refunds exactly.
@@ -370,14 +370,14 @@ func TestNodeTrySendReferenceCap(t *testing.T) {
 			t.Fatalf("send %d: %v %v", i/2, got, err)
 		}
 	}
-	if got := n.pin.refs.used.Load(); got != 4 {
+	if _, got := n.pin.used(); got != 4 {
 		t.Fatalf("%d references outstanding, want 4", got)
 	}
 	got, err := ch.TrySend(ctx, peers[4:6], []byte("x"))
 	if err != nil || got[0] != SendWouldBlock || got[1] != SendWouldBlock {
 		t.Fatalf("over the reference cap: %v %v", got, err)
 	}
-	if got := n.pin.refs.used.Load(); got != 4 {
+	if _, got := n.pin.used(); got != 4 {
 		t.Fatalf("%d references after a refusal, want 4", got)
 	}
 	for _, bc := range bcs {
@@ -403,7 +403,7 @@ func TestNodeTrySendEmptyMessagesPayOverhead(t *testing.T) {
 			t.Fatalf("empty send %d: %v %v", i, got, err)
 		}
 	}
-	if got := n.pin.bytes.used.Load(); got != 3*payloadOverhead {
+	if got, _ := n.pin.used(); got != 3*payloadOverhead {
 		t.Fatalf("%d bytes charged for three empty messages, want %d", got, 3*payloadOverhead)
 	}
 	got, err := ch.TrySend(context.Background(), peers[3:4], []byte{})
@@ -459,8 +459,7 @@ func TestNodeTrySendSaturationStaysWithinLimits(t *testing.T) {
 				return
 			default:
 			}
-			if n.pin.bytes.used.Load() > limitB || n.pin.refs.used.Load() > limitR ||
-				n.pin.bytes.used.Load() < 0 || n.pin.refs.used.Load() < 0 {
+			if b, r := n.pin.used(); b > limitB || r > limitR || b < 0 || r < 0 {
 				over.Add(1)
 			}
 			time.Sleep(50 * time.Microsecond)
@@ -504,34 +503,34 @@ func TestNodeTrySendSaturationStaysWithinLimits(t *testing.T) {
 // The reference budget must never show room while the reference it paid for is still live: between the
 // live count dropping and the slot returning, the budget may be higher than the live count, never lower.
 func TestUnrefReturnsBudgetAfterLiveCountDrops(t *testing.T) {
-	pin := &pinBudget{bytes: gauge{limit: 1 << 20}, refs: gauge{limit: 3}}
+	pin := &pinBudget{maxBytes: 1 << 20, maxRefs: 3}
 	src := &payloadSrc{parts: [][]byte{[]byte("abc")}, total: 3, pin: pin}
 	pl := src.get() // the caller's reference
 	if pl == nil || !pl.ref() || !pl.ref() {
 		t.Fatal("could not take three references")
 	}
-	if pin.refs.take(1) {
+	if pin.take(0, 1) {
 		t.Fatal("a fourth reference was admitted")
 	}
 	var checks int
 	unrefGap = func(p *payload) {
 		checks++
-		if live, budget := int64(p.refs.Load()), pin.refs.used.Load(); budget < live {
-			t.Errorf("budget counts %d references while %d are live", budget, live)
+		if _, budget := pin.used(); budget < int64(p.refs.Load()) {
+			t.Errorf("budget counts %d references while %d are live", budget, p.refs.Load())
 		}
-		if pin.refs.take(1) { // a concurrent admission in the gap must not exceed the cap
+		if pin.take(0, 1) { // a concurrent admission in the gap must not exceed the cap
 			if live := int64(p.refs.Load()); live+1 > 3 {
 				t.Errorf("admission in the gap gave %d live references, cap 3", live+1)
 			}
-			pin.refs.used.Add(-1)
+			pin.give(0, 1)
 		}
 	}
 	defer func() { unrefGap = nil }()
 	for range 3 {
 		pl.unref()
 	}
-	if checks != 3 || pin.refs.used.Load() != 0 || pin.bytes.used.Load() != 0 {
-		t.Fatalf("%d checks, %d references and %d bytes left", checks, pin.refs.used.Load(), pin.bytes.used.Load())
+	if b, r := pin.used(); checks != 3 || r != 0 || b != 0 {
+		t.Fatalf("%d checks, %d references and %d bytes left", checks, r, b)
 	}
 }
 
@@ -629,7 +628,7 @@ func TestNodeTrySendCancelAfterAcceptKeepsCopyUntilRelease(t *testing.T) {
 		t.Fatalf("statuses %v, want accepted then canceled", got)
 	}
 	time.Sleep(100 * time.Millisecond)
-	if b, r := n.pin.bytes.used.Load(), n.pin.refs.used.Load(); b != int64(len(msg))+payloadOverhead || r != 1 {
+	if b, r := n.pin.used(); b != int64(len(msg))+payloadOverhead || r != 1 {
 		t.Fatalf("while peer 0 holds the copy: %d bytes and %d references charged, want %d and 1",
 			b, r, int64(len(msg))+payloadOverhead)
 	}
@@ -724,11 +723,12 @@ func TestNodeWritableWakesAfterBusyRefusalWithoutEvents(t *testing.T) {
 	p, _, _ := attachBlockable(t, ctx, n, ln, cfg)
 	time.Sleep(100 * time.Millisecond) // let negotiation traffic finish
 	entered, release := make(chan struct{}), make(chan struct{})
-	p.conn.onCmd = func() {
-		p.conn.onCmd = nil
+	hold := func() {
+		p.conn.onCmd.Store(nil)
 		close(entered)
 		<-release // the owner is busy, and this command produces no core event
 	}
+	p.conn.onCmd.Store(&hold)
 	if !p.conn.post(command{kind: cmdAssemblyExpired, op: 999}) { // an operation nobody armed: no core event
 		t.Fatal("the owner did not take the command")
 	}
@@ -821,4 +821,138 @@ func TestNodeWritableWakesWhenSharedPinRoomFrees(t *testing.T) {
 	for _, bc := range bcs[4:] {
 		close(bc.release)
 	}
+}
+
+// pinNode returns a Node with the given pin limits and idle peers, plus a context.
+func pinNode(t *testing.T, bytes, refs int64, peers int) (*Node, []*Peer, context.Context) {
+	t.Helper()
+	oldB, oldR := maxNodePinnedBytes, maxNodePinnedRefs
+	maxNodePinnedBytes, maxNodePinnedRefs = bytes, refs
+	t.Cleanup(func() { maxNodePinnedBytes, maxNodePinnedRefs = oldB, oldR })
+	cfg := Config{Channel: "control", MaxPeers: peers}
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Close() })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	var ps []*Peer
+	for range peers {
+		p, _, _ := attachBlockable(t, ctx, n, ln, cfg)
+		ps = append(ps, p)
+	}
+	time.Sleep(100 * time.Millisecond) // negotiation traffic settles; idle peers' own timers fire after 10 s
+	return n, ps, ctx
+}
+
+// wokeWithin reports whether the waiter returns without error inside d.
+func wokeWithin(ctx context.Context, wait func(context.Context) error, d time.Duration) bool {
+	c, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	return wait(c) == nil
+}
+
+// Room freed by a caller's own release of a copy, with no send accepted anywhere, wakes a waiter that another call's
+// refusal registered.
+func TestNodeWritableWakesOnCallerOnlyRelease(t *testing.T) {
+	msg := bytes.Repeat([]byte("m"), 1000)
+	n, peers, ctx := pinNode(t, 1000+payloadOverhead+500, 100, 2) // room for one copy only
+	holder := &payloadSrc{parts: [][]byte{msg}, total: uint64(len(msg)), pin: n.pin}
+	if holder.get() == nil { // a caller in the middle of handing a message out
+		t.Fatal("the holder could not take its copy")
+	}
+	ch := n.Channel("control")
+	wait, err := ch.Writable(peers[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := ch.TrySend(ctx, peers[:1], msg); err != nil || st[0] != SendWouldBlock {
+		t.Fatalf("send over the copy limit: %v %v", st, err)
+	}
+	if wokeWithin(ctx, wait, 300*time.Millisecond) {
+		t.Fatal("the waiter woke while the room was still held")
+	}
+	wait, _ = ch.Writable(peers[:1])
+	if st, _ := ch.TrySend(ctx, peers[:1], msg); st[0] != SendWouldBlock {
+		t.Fatalf("second refusal: %v", st)
+	}
+	done := make(chan bool, 1)
+	go func() { done <- wokeWithin(ctx, wait, 3*time.Second) }()
+	time.Sleep(100 * time.Millisecond)
+	holder.release() // the only change: a caller releases its own copy, nothing was accepted
+	if !<-done {
+		t.Fatal("the waiter was not woken when the caller released its copy")
+	}
+	if b, r := n.pin.used(); b != 0 || r != 0 {
+		t.Fatalf("%d bytes and %d references still held", b, r)
+	}
+}
+
+// A reference refused after the copy was built is refunded exactly: the copy and the caller's reference go back, and
+// a waiter registered earlier is not woken by that transient hold, only by the room really coming back.
+func TestNodeWritableFailedReferenceRefundsExactly(t *testing.T) {
+	msg := bytes.Repeat([]byte("m"), 100)
+	n, peers, ctx := pinNode(t, 1<<20, 2, 2) // two references; one is held elsewhere
+	holder := &payloadSrc{parts: [][]byte{msg}, total: uint64(len(msg)), pin: n.pin}
+	if holder.get() == nil {
+		t.Fatal("the holder could not take its copy")
+	}
+	heldB, heldR := n.pin.used()
+	ch := n.Channel("control")
+	wait, err := ch.Writable(peers[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 { // the copy is taken, then the recipient's reference is refused
+		if st, err := ch.TrySend(ctx, peers[:1], msg); err != nil || st[0] != SendWouldBlock {
+			t.Fatalf("send %d: %v %v", i, st, err)
+		}
+		if b, r := n.pin.used(); b != heldB || r != heldR {
+			t.Fatalf("after the failed reference %d bytes and %d references are held, want %d and %d", b, r, heldB, heldR)
+		}
+	}
+	if wokeWithin(ctx, wait, 300*time.Millisecond) {
+		t.Fatal("a refunded transient hold woke the waiter")
+	}
+	wait, _ = ch.Writable(peers[:1])
+	if st, _ := ch.TrySend(ctx, peers[:1], msg); st[0] != SendWouldBlock {
+		t.Fatalf("refusal before the real release: %v", st)
+	}
+	holder.release()
+	if !wokeWithin(ctx, wait, 3*time.Second) {
+		t.Fatal("the waiter was not woken when the room came back")
+	}
+	if st, err := ch.TrySend(ctx, peers[:1], msg); err != nil || st[0] != SendAccepted {
+		t.Fatalf("retry: %v %v", st, err)
+	}
+}
+
+// A refused retry that releases its own copy must not wake its own waiter while others still hold the room.
+func TestNodeWritableRefusedRetryDoesNotWakeItself(t *testing.T) {
+	msg := bytes.Repeat([]byte("m"), 100)
+	n, peers, ctx := pinNode(t, 1<<20, 2, 2) // two references; one is held elsewhere, so a retry needs 2 and has 1
+	holder := &payloadSrc{parts: [][]byte{msg}, total: uint64(len(msg)), pin: n.pin}
+	if holder.get() == nil {
+		t.Fatal("the holder could not take its copy")
+	}
+	ch := n.Channel("control")
+	for i := range 5 { // repeated retries, each building a copy and releasing it again
+		wait, err := ch.Writable(peers[:1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st, err := ch.TrySend(ctx, peers[:1], msg); err != nil || st[0] != SendWouldBlock {
+			t.Fatalf("retry %d: %v %v", i, st, err)
+		}
+		if wokeWithin(ctx, wait, 100*time.Millisecond) {
+			t.Fatalf("retry %d woke its own waiter", i)
+		}
+	}
+	holder.release()
 }

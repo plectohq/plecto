@@ -78,17 +78,19 @@ func TestGeneratedGoNodeLoopback(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		nodeDialsGo bool
+		fragmented  bool
 	}{
 		{name: "Go dials Node"},
 		{name: "Node dials Go", nodeDialsGo: true},
+		{name: "fragmented multipart in both directions", fragmented: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			runGeneratedGoNodeLoopback(t, test.nodeDialsGo)
+			runGeneratedGoNodeLoopback(t, test.nodeDialsGo, test.fragmented)
 		})
 	}
 }
 
-func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
+func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo, fragmented bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	wasm := filepath.Join("..", "coregen", "core.wasm")
@@ -106,6 +108,9 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
 			}
 		}()
 		args = append(args, "--connect", "127.0.0.1", fmt.Sprint(listener.Addr().(*net.TCPAddr).Port))
+	}
+	if fragmented {
+		args = append(args, "--fragmented")
 	}
 	child := exec.CommandContext(ctx, "node", args...)
 	stdout, err := child.StdoutPipe()
@@ -165,14 +170,23 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
 			t.Errorf("close loopback connection: %v", err)
 		}
 	}()
-	host, err := newCoreHost(conn, 1024, 8)
+	localBytes := uint32(1024)
+	if fragmented {
+		localBytes = 20_000
+	}
+	host, err := newCoreHost(conn, localBytes, 8)
 	if err != nil {
 		t.Fatal(err)
 	}
+	host.fragmented = fragmented
 	if err := host.start(); err != nil {
 		t.Fatalf("Go core loopback: %v; Go trace=%q; Node stderr=%s", err, host.trace, stderr.String())
 	}
-	resultLine, err := readBoundedLine(reader, 16*1024)
+	resultLimit := 16 * 1024
+	if fragmented {
+		resultLimit = 64 * 1024
+	}
+	resultLine, err := readBoundedLine(reader, resultLimit)
 	if err != nil {
 		t.Fatalf("Node result record missing: %v; stderr=%s", err, stderr.String())
 	}
@@ -185,42 +199,84 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
 	if err := json.Unmarshal([]byte(resultLine), &result); err != nil {
 		t.Fatalf("invalid Node result record: %v", err)
 	}
-	if len(result.Deliveries) != 2 || result.Releases != 3 || result.LiveBuffers != 0 {
+	expectedTransfers := 2
+	expectedNodeReleases := 3
+	if fragmented {
+		expectedTransfers = 1
+		expectedNodeReleases = 2
+	}
+	if len(result.Deliveries) != expectedTransfers || result.Releases != expectedNodeReleases || result.LiveBuffers != 0 {
 		t.Fatalf("Node delivery/release state mismatch: deliveries=%d releases=%d live=%d", len(result.Deliveries), result.Releases, result.LiveBuffers)
 	}
-	if len(result.Allocations) != 2 || len(result.ReleaseHandles) != 2 ||
-		result.Allocations[0].Slot != result.Allocations[1].Slot ||
-		result.Allocations[0].Generation == 0 ||
-		result.Allocations[1].Generation != result.Allocations[0].Generation+1 ||
-		result.ReleaseHandles[0].Slot != result.Allocations[0].Slot ||
-		result.ReleaseHandles[0].Generation != result.Allocations[0].Generation ||
-		result.ReleaseHandles[1].Slot != result.Allocations[1].Slot ||
-		result.ReleaseHandles[1].Generation != result.Allocations[1].Generation {
-		t.Fatalf("Node buffer allocation/release handles mismatch: allocations=%+v releases=%+v",
-			result.Allocations, result.ReleaseHandles)
+	if len(result.Allocations) != expectedTransfers || len(result.ReleaseHandles) != expectedTransfers {
+		t.Fatalf("Node allocation/release count mismatch: allocations=%d releases=%d", len(result.Allocations), len(result.ReleaseHandles))
 	}
-	if result.Deliveries[0].Channel != 3 || !equalStrings(result.Deliveries[0].Parts, []string{"hi", ""}) ||
+	for i := range result.Allocations {
+		if result.Allocations[i].Generation == 0 ||
+			result.ReleaseHandles[i].Slot != result.Allocations[i].Slot ||
+			result.ReleaseHandles[i].Generation != result.Allocations[i].Generation ||
+			(i > 0 && (result.Allocations[i].Slot != result.Allocations[i-1].Slot ||
+				result.Allocations[i].Generation != result.Allocations[i-1].Generation+1)) {
+			t.Fatalf("Node buffer allocation/release handles mismatch: allocations=%+v releases=%+v",
+				result.Allocations, result.ReleaseHandles)
+		}
+	}
+	if fragmented {
+		if result.Deliveries[0].Channel != 3 || !equalStrings(result.Deliveries[0].Parts, fragmentedParts()) {
+			t.Fatal("Node received unexpected fragmented multipart data")
+		}
+	} else if result.Deliveries[0].Channel != 3 || !equalStrings(result.Deliveries[0].Parts, []string{"hi", ""}) ||
 		result.Deliveries[1].Channel != 3 || !equalStrings(result.Deliveries[1].Parts, []string{"hey"}) {
 		t.Fatalf("Node received unexpected channel parts: %#v", result.Deliveries)
 	}
-	if host.credits != 2 || host.localDone != 2 || host.releases != 3 || len(host.buffers) != 0 {
+	if host.credits != expectedTransfers || host.localDone != expectedTransfers ||
+		host.releases != expectedTransfers+1 || len(host.buffers) != 0 {
 		t.Fatalf("Go send settlement mismatch: credits=%d localDone=%d releases=%d live=%d",
 			host.credits, host.localDone, host.releases, len(host.buffers))
 	}
-	if len(host.frames) != 2 || len(result.DataFrames) != 2 || len(result.Credits) != 2 || len(result.SentDataFrames) != 1 {
+	expectedFrames := 2
+	expectedCredits := 2
+	expectedNodeFrames := 1
+	if fragmented {
+		expectedFrames = 2
+		expectedCredits = 1
+		expectedNodeFrames = 2
+	}
+	if len(host.frames) != expectedFrames || len(result.DataFrames) != expectedFrames ||
+		len(result.Credits) != expectedCredits || len(result.SentDataFrames) != expectedNodeFrames {
 		t.Fatalf("wire frame count mismatch: goDATA=%d nodeDATA=%d credits=%d nodeSent=%d",
 			len(host.frames), len(result.DataFrames), len(result.Credits), len(result.SentDataFrames))
 	}
-	for i, expected := range [][]string{{"hi", ""}, {"hey"}} {
-		if err := checkDataFrame(host.frames[i], 3, expected); err != nil {
-			t.Fatalf("Go DATA frame %d: %v", i, err)
+	if fragmented {
+		if err := checkFragmentedDataFrames(host.frames, 3, fragmentedParts()); err != nil {
+			t.Fatalf("Go-to-Node DATA: %v", err)
 		}
-		nodeFrame, err := base64.StdEncoding.DecodeString(result.DataFrames[i])
+		observedFrames, err := decodeFrames(result.DataFrames)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := checkDataFrame(nodeFrame, 3, expected); err != nil {
-			t.Fatalf("Node observed DATA frame %d: %v", i, err)
+		if err := checkFragmentedDataFrames(observedFrames, 3, fragmentedParts()); err != nil {
+			t.Fatalf("Node observed Go DATA: %v", err)
+		}
+		nodeFrames, err := decodeFrames(result.SentDataFrames)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkFragmentedDataFrames(nodeFrames, 7, fragmentedParts()); err != nil {
+			t.Fatalf("Node-to-Go DATA: %v", err)
+		}
+	} else {
+		for i, expected := range [][]string{{"hi", ""}, {"hey"}} {
+			if err := checkDataFrame(host.frames[i], 3, expected); err != nil {
+				t.Fatalf("Go DATA frame %d: %v", i, err)
+			}
+			nodeFrame, err := base64.StdEncoding.DecodeString(result.DataFrames[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := checkDataFrame(nodeFrame, 3, expected); err != nil {
+				t.Fatalf("Node observed DATA frame %d: %v", i, err)
+			}
 		}
 	}
 	for i, encoded := range result.Credits {
@@ -229,7 +285,9 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
 			t.Fatal(err)
 		}
 		wantBytes := uint32(2)
-		if i == 1 {
+		if fragmented {
+			wantBytes = loopbackFragmentedPayloadBytes
+		} else if i == 1 {
 			wantBytes = 3
 		}
 		if len(frame) != 20 || frame[2] != 5 || frame[3] != 0 || binary.BigEndian.Uint32(frame[4:8]) != 3 ||
@@ -238,12 +296,19 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
 			t.Fatalf("Node CREDIT %d has unexpected wire fields", i)
 		}
 	}
+	writeLifecycleOK := equalStrings(result.WriteLifecycle,
+		[]string{"send_started", "read_deferred", "wire_written", "read_serviced", "credit_received", "write_complete_submitted"})
+	if fragmented {
+		writeLifecycleOK = countString(result.WriteLifecycle, "send_started") == 2 &&
+			countString(result.WriteLifecycle, "wire_written") == 2 &&
+			countString(result.WriteLifecycle, "write_complete_submitted") == 2 &&
+			countString(result.WriteLifecycle, "credit_received") == 1
+	}
 	if !result.SendAccepted || len(result.SendReleaseHandles) != 1 || result.SendReleaseHandles[0].Slot != 63 ||
 		result.SendReleaseHandles[0].Generation != 1 || len(result.ReceivedCredits) != 1 ||
 		!equalUint32s(result.SendLocalDone, []uint32{901}) ||
 		!equalStrings(result.SendLifecycle, []string{"local_done", "release"}) ||
-		!equalStrings(result.WriteLifecycle,
-			[]string{"send_started", "read_deferred", "wire_written", "read_serviced", "credit_received", "write_complete_submitted"}) {
+		!writeLifecycleOK {
 		t.Fatalf("Node send ownership mismatch: accepted=%v done=%v releases=%+v lifecycle=%v write=%v returnedCredits=%d",
 			result.SendAccepted, result.SendLocalDone, result.SendReleaseHandles, result.SendLifecycle,
 			result.WriteLifecycle, len(result.ReceivedCredits))
@@ -252,15 +317,25 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := checkDataFrame(nodeInbound, 7, []string{"up", ""}); err != nil {
-		t.Fatalf("Node-to-Go DATA frame: %v", err)
+	if !fragmented {
+		if err := checkDataFrame(nodeInbound, 7, []string{"up", ""}); err != nil {
+			t.Fatalf("Node-to-Go DATA frame: %v", err)
+		}
+	}
+	expectedParts := []string{"up", ""}
+	if fragmented {
+		expectedParts = fragmentedParts()
 	}
 	if len(host.receiveParts) != 1 || host.receiveChannels[0] != 7 ||
-		!equalStrings(host.receiveParts[0], []string{"up", ""}) ||
+		!equalStrings(host.receiveParts[0], expectedParts) ||
 		len(host.receiveAllocations) != 1 || len(host.receiveReleases) != 1 ||
 		host.receiveAllocations[0] != host.receiveReleases[0] || len(host.receiveBuffers) != 0 {
-		t.Fatalf("Go inbound buffer lifecycle mismatch: channels=%v parts=%v allocated=%v released=%v live=%d",
-			host.receiveChannels, host.receiveParts, host.receiveAllocations, host.receiveReleases, len(host.receiveBuffers))
+		if fragmented {
+			t.Fatal("Go inbound fragmented buffer lifecycle mismatch")
+		} else {
+			t.Fatalf("Go inbound buffer lifecycle mismatch: channels=%v parts=%v allocated=%v released=%v live=%d",
+				host.receiveChannels, host.receiveParts, host.receiveAllocations, host.receiveReleases, len(host.receiveBuffers))
+		}
 	}
 	returnedCredit, err := base64.StdEncoding.DecodeString(result.ReceivedCredits[0])
 	if err != nil {
@@ -268,12 +343,70 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo bool) {
 	}
 	if len(returnedCredit) != 20 || returnedCredit[2] != 5 || returnedCredit[3] != 0 ||
 		binary.BigEndian.Uint32(returnedCredit[4:8]) != 7 || binary.BigEndian.Uint32(returnedCredit[8:12]) != 8 ||
-		binary.BigEndian.Uint32(returnedCredit[12:16]) != 2 || binary.BigEndian.Uint32(returnedCredit[16:20]) != 1 {
+		binary.BigEndian.Uint32(returnedCredit[12:16]) != expectedNodeCreditBytes(fragmented) ||
+		binary.BigEndian.Uint32(returnedCredit[16:20]) != 1 {
 		t.Fatalf("Go CREDIT returned incorrect bytes or slot count")
 	}
 	if len(host.writeCredits) != 1 || !bytes.Equal(host.writeCredits[0], returnedCredit) || len(host.buffers) != 0 {
 		t.Fatalf("Go credit/release output mismatch: credits=%d liveSendBuffers=%d", len(host.writeCredits), len(host.buffers))
 	}
+}
+
+func fragmentedParts() []string {
+	return []string{strings.Repeat("a", loopbackFragmentedFirstPartBytes), "bc"}
+}
+
+func expectedNodeCreditBytes(fragmented bool) uint32 {
+	if fragmented {
+		return loopbackFragmentedPayloadBytes
+	}
+	return 2
+}
+
+func countString(values []string, want string) int {
+	count := 0
+	for _, value := range values {
+		if value == want {
+			count++
+		}
+	}
+	return count
+}
+
+func decodeFrames(encoded []string) ([][]byte, error) {
+	frames := make([][]byte, len(encoded))
+	for i, frame := range encoded {
+		decoded, err := base64.StdEncoding.DecodeString(frame)
+		if err != nil {
+			return nil, fmt.Errorf("decode frame %d: %w", i, err)
+		}
+		frames[i] = decoded
+	}
+	return frames, nil
+}
+
+func checkFragmentedDataFrames(frames [][]byte, channel uint32, parts []string) error {
+	if len(frames) != 2 {
+		return fmt.Errorf("got %d frames, want 2", len(frames))
+	}
+	first, continuation := frames[0], frames[1]
+	if len(first) != 12+16_384 || len(continuation) != 12+1 ||
+		binary.BigEndian.Uint16(first[:2]) != 0x504d || first[2] != 4 || first[3] != 1 ||
+		binary.BigEndian.Uint32(first[4:8]) != channel || binary.BigEndian.Uint32(first[8:12]) != 16_384 ||
+		binary.BigEndian.Uint16(first[12:14]) != uint16(len(parts)) || binary.BigEndian.Uint16(first[14:16]) != 0 ||
+		binary.BigEndian.Uint32(first[16:20]) != uint32(len(parts[0])) ||
+		binary.BigEndian.Uint32(first[20:24]) != uint32(len(parts[1])) ||
+		binary.BigEndian.Uint16(continuation[:2]) != 0x504d || continuation[2] != 4 || continuation[3] != 2 ||
+		binary.BigEndian.Uint32(continuation[4:8]) != channel || binary.BigEndian.Uint32(continuation[8:12]) != 1 {
+		return fmt.Errorf("frame lengths, flags, channel, or part table do not match")
+	}
+	payload := []byte(strings.Join(parts, ""))
+	firstPayload := first[24:]
+	if len(firstPayload) != len(payload)-1 || !bytes.Equal(firstPayload, payload[:len(firstPayload)]) ||
+		!bytes.Equal(continuation[12:], payload[len(payload)-1:]) {
+		return fmt.Errorf("fragment payload bytes or multipart split do not match")
+	}
+	return nil
 }
 
 func readBoundedLine(reader *bufio.Reader, limit int) ([]byte, error) {

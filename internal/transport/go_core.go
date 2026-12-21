@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/plectohq/plecto/internal/abi"
@@ -13,9 +14,11 @@ import (
 )
 
 const (
-	connSlot   = uint32(0)
-	connGen    = uint32(1)
-	bufferSlot = uint32(1)
+	connSlot                         = uint32(0)
+	connGen                          = uint32(1)
+	bufferSlot                       = uint32(1)
+	loopbackFragmentedFirstPartBytes = 16_371
+	loopbackFragmentedPayloadBytes   = loopbackFragmentedFirstPartBytes + 2
 )
 
 type coreHost struct {
@@ -50,6 +53,7 @@ type coreHost struct {
 	writeCalls         uint32
 	writtenBytes       uint64
 	stepDepth          int
+	fragmented         bool
 }
 
 type sendIntent struct {
@@ -291,8 +295,12 @@ func (h *coreHost) writeAction(action abiAction) error {
 	written := 0
 	chunkIndex := 0
 	frameCalls := 0
+	chunkLimits := []int{1, 3, 5}
+	if h.fragmented {
+		chunkLimits = []int{4_093, 3, 1}
+	}
 	for written < len(frame) {
-		limit := []int{1, 3, 5}[chunkIndex%3]
+		limit := chunkLimits[chunkIndex%len(chunkLimits)]
 		chunkIndex++
 		end := written + limit
 		if end > len(frame) {
@@ -402,9 +410,15 @@ func (h *coreHost) readAction(action abiAction) error {
 		return h.step(abiEvent{kind: abi.EventPayloadComplete, op: action.op, meta: meta})
 	case abi.ActionPeerReady:
 		h.ready = true
-		h.pendingSends = append(h.pendingSends,
-			sendIntent{accepted: true, generation: 1, parts: []string{"hi", ""}},
-			sendIntent{accepted: false, generation: 2, parts: []string{"hey"}})
+		if h.fragmented {
+			h.pendingSends = append(h.pendingSends,
+				sendIntent{accepted: true, generation: 1,
+					parts: []string{strings.Repeat("a", loopbackFragmentedFirstPartBytes), "bc"}})
+		} else {
+			h.pendingSends = append(h.pendingSends,
+				sendIntent{accepted: true, generation: 1, parts: []string{"hi", ""}},
+				sendIntent{accepted: false, generation: 2, parts: []string{"hey"}})
+		}
 		return nil
 	case abi.ActionPeerClosed:
 		return nil
@@ -481,8 +495,12 @@ func (h *coreHost) readAction(action abiAction) error {
 
 func (h *coreHost) readExact(dst []byte) error {
 	chunkIndex := 0
+	chunkLimits := []int{1, 3, 5}
+	if h.fragmented {
+		chunkLimits = []int{4_093, 3, 1}
+	}
 	for offset := 0; offset < len(dst); {
-		limit := []int{1, 3, 5}[chunkIndex%3]
+		limit := chunkLimits[chunkIndex%len(chunkLimits)]
 		chunkIndex++
 		end := offset + limit
 		if end > len(dst) {
@@ -565,7 +583,9 @@ func (h *coreHost) markFrame() error {
 		return nil
 	}
 	wantBytes := uint32(2)
-	if h.credits == 1 {
+	if h.fragmented {
+		wantBytes = loopbackFragmentedPayloadBytes
+	} else if h.credits == 1 {
 		wantBytes = 3
 	}
 	if binary.BigEndian.Uint16(frame[:2]) != 0x504d || frame[3] != 0 || binary.BigEndian.Uint32(frame[8:12]) != 8 ||
@@ -574,6 +594,10 @@ func (h *coreHost) markFrame() error {
 		return errors.New("unexpected returned CREDIT fields")
 	}
 	h.credits++
+	if h.fragmented {
+		h.closeRequested = true
+		return nil
+	}
 	if h.credits == 1 {
 		h.pendingSends = append(h.pendingSends, sendIntent{accepted: true, generation: 2, parts: []string{"hey"}})
 		return nil

@@ -33,12 +33,13 @@ const P = {
 };
 
 class CoreHost {
-  constructor(exports, socket, fragmented) {
+  constructor(exports, socket, fragmented, abortFirst) {
     this.core = exports;
     this.memory = new DataView(exports.memory.buffer);
     this.bytes = new Uint8Array(exports.memory.buffer);
     this.socket = socket;
     this.fragmented = fragmented;
+    this.abortFirst = abortFirst;
     this.now = process.hrtime.bigint() / 1000n;
     this.buffers = new Map();
     this.frame = null;
@@ -66,6 +67,22 @@ class CoreHost {
   }
 
   region(id) { return this.core.region(id) >>> 0; }
+
+  queueLocalSend() {
+    const parts = this.fragmented
+      ? [Buffer.alloc(fragmentedFirstPartBytes, 0x61), Buffer.from('bc')]
+      : [Buffer.from('up'), Buffer.alloc(0)];
+    const payload = Buffer.concat(parts);
+    this.buffers.set(`${P.sendBufferSlot}/${P.sendBufferGeneration}`, payload);
+    const meta = Buffer.alloc(20 + parts.length * 4);
+    meta.writeUInt32LE(P.sendBufferSlot, 0);
+    meta.writeUInt32LE(P.sendBufferGeneration, 4);
+    meta.writeUInt32LE(0, 8);
+    meta.writeUInt32LE(payload.length, 12);
+    meta.writeUInt32LE(parts.length, 16);
+    parts.forEach((part, index) => meta.writeUInt32LE(part.length, 20 + index * 4));
+    this.pendingEvents.push({ kind: A.submitSend, op: P.sendOperation, channel: 3, meta });
+  }
 
   init() {
     const config = Buffer.alloc(P.configSize + P.declarationSize + 7);
@@ -135,13 +152,17 @@ class CoreHost {
       trace(`step action kind=${record.readUInt32LE(P.rKind)} op=${record.readUInt32LE(P.rOp)} metadata=${length}`);
     }
     for (const action of actions) {
+      if (this.closed) continue;
       if (action.kind === A.writeFrame || action.kind === A.writeData) await this.writeFrame(action);
     }
     for (const action of actions) {
-      if (action.kind !== A.writeFrame && action.kind !== A.writeData) await this.action(action);
+      if (action.kind === A.writeFrame || action.kind === A.writeData) continue;
+      if (this.closed && ![A.sendResult, A.sendLocalDone, A.releaseBuffer].includes(action.kind)) continue;
+      await this.action(action);
     }
     while (this.pendingEvents.length) {
       const event = this.pendingEvents.shift();
+      if (this.closed && event.kind !== A.deliveryReleased) continue;
       await this.step([event]);
     }
   }
@@ -169,6 +190,15 @@ class CoreHost {
     }
     if (frame.length < 12) throw new Error('short core frame write');
     if (frame[2] === P.credit) this.credits.push(Buffer.from(frame));
+    if (isData && this.abortFirst && (frame[3] & P.first) !== 0 && (frame[3] & P.last) === 0) {
+      await writeChunk(this.socket, frame.subarray(0, frame.length - 1));
+      this.writeLifecycle.push('wire_truncated');
+      this.deferReadActions -= 1;
+      this.abortFirst = false;
+      await new Promise((resolve) => this.socket.end(resolve));
+      await this.step([{ kind: A.transportClosed, meta: u32(5) }]);
+      return;
+    }
     let chunkIndex = 0;
     const chunkLimits = this.fragmented ? [4_093, 3, 1] : [1, 3, 5];
     for (let offset = 0; offset < frame.length;) {
@@ -291,17 +321,7 @@ class CoreHost {
     }
     if (action.kind === A.peerReady) {
       this.ready = true;
-      const parts = this.fragmented ? [Buffer.alloc(fragmentedFirstPartBytes, 0x61), Buffer.from('bc')] : [Buffer.from('up'), Buffer.alloc(0)];
-      const payload = Buffer.concat(parts);
-      this.buffers.set(`${P.sendBufferSlot}/${P.sendBufferGeneration}`, payload);
-      const meta = Buffer.alloc(20 + parts.length * 4);
-      meta.writeUInt32LE(P.sendBufferSlot, 0);
-      meta.writeUInt32LE(P.sendBufferGeneration, 4);
-      meta.writeUInt32LE(0, 8);
-      meta.writeUInt32LE(payload.length, 12);
-      meta.writeUInt32LE(parts.length, 16);
-      parts.forEach((part, index) => meta.writeUInt32LE(part.length, 20 + index * 4));
-      this.pendingEvents.push({ kind: A.submitSend, op: P.sendOperation, channel: 3, meta });
+      if (!this.abortFirst) this.queueLocalSend();
       return;
     }
     if (action.kind === A.deliver) {
@@ -326,6 +346,7 @@ class CoreHost {
       for (const length of lengths) { parts.push(Buffer.from(buffer.subarray(cursor, cursor + length))); cursor += length; }
       this.deliveries.push({ channel: action.channel, parts: parts.map((part) => part.toString('utf8')) });
       this.pendingEvents.push({ kind: A.deliveryReleased, op: action.op });
+      if (this.abortFirst) this.queueLocalSend();
       return;
     }
     if (action.kind === A.releaseBuffer) {
@@ -344,7 +365,8 @@ class CoreHost {
     }
     if (action.kind === A.sendLocalDone) {
       if (action.op !== P.sendOperation) throw new Error('Node local completion names an unexpected send');
-      this.sendLocalDone.push(action.op);
+      if (action.meta.length < 4) throw new Error('Node local completion omitted its result');
+      this.sendLocalDone.push({ operation: action.op, result: action.meta.readUInt32LE(0) });
       this.sendLifecycle.push('local_done');
       return;
     }
@@ -357,7 +379,12 @@ class CoreHost {
     }
     if ([A.remoteReady, A.negotiationDeadline, A.assemblyDeadline].includes(action.kind)) return;
     if ([A.abort, A.attachRefused].includes(action.kind)) throw new Error(`core aborted with action ${action.kind}`);
-    if (action.kind === A.peerClosed) { this.closed = true; return; }
+    if (action.kind === A.peerClosed) {
+      this.deferredReadActions.length = 0;
+      this.pendingEvents = this.pendingEvents.filter((event) => event.kind === A.deliveryReleased);
+      this.closed = true;
+      return;
+    }
     throw new Error(`unsupported core action ${action.kind}`);
   }
 
@@ -451,7 +478,12 @@ if (process.argv[3] === '--connect') {
   server.close();
 }
 socket.setNoDelay(true);
-const host = new CoreHost(exports, socket, process.argv.includes('--fragmented'));
+const host = new CoreHost(
+  exports,
+  socket,
+  process.argv.includes('--fragmented'),
+  process.argv.includes('--abort-first'),
+);
 host.init();
 await host.run();
 process.stdout.write(`${JSON.stringify({ deliveries: host.deliveries, credits: host.credits.map((frame) => frame.toString('base64')), receivedCredits: host.receivedCredits.map((frame) => frame.toString('base64')), releases: host.releases, allocations: host.allocations, releaseHandles: host.releaseHandles, dataFrames: host.dataFrames.map((frame) => frame.toString('base64')), sentDataFrames: host.sentDataFrames.map((frame) => frame.toString('base64')), sendAccepted: host.sendAccepted, sendLocalDone: host.sendLocalDone, sendReleaseHandles: host.sendReleaseHandles, sendLifecycle: host.sendLifecycle, writeLifecycle: host.writeLifecycle, liveBuffers: host.buffers.size })}\n`);

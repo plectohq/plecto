@@ -24,6 +24,7 @@ const (
 type coreHost struct {
 	core               *coregen.Module
 	conn               net.Conn
+	generation         uint32
 	now                uint64
 	started            time.Time
 	buffers            map[uint64][]byte
@@ -35,6 +36,7 @@ type coreHost struct {
 	receiveParts       [][]string
 	receiveChannels    []uint32
 	receiveReleases    []uint64
+	receiveCanceled    []uint64
 	writeCredits       [][]byte
 	rxFrame            []byte
 	ready              bool
@@ -45,6 +47,9 @@ type coreHost struct {
 	frames             [][]byte
 	results            map[uint32]uint32
 	closeRequested     bool
+	keepConnectionOpen bool
+	staleBeforeRead    *abiEvent
+	staleIgnored       bool
 	pendingReads       []abiAction
 	pendingWrites      []abiAction
 	pendingEvents      []abiEvent
@@ -54,6 +59,13 @@ type coreHost struct {
 	writtenBytes       uint64
 	stepDepth          int
 	fragmented         bool
+	peerClosed         bool
+	actionCount        int
+	incompleteRead     *incompleteRead
+}
+
+type incompleteRead struct {
+	operation, capacity, slot, generation, offset, wanted, bytesRead uint32
 }
 
 type sendIntent struct {
@@ -99,14 +111,22 @@ func newCoreHost(conn net.Conn, localBytes uint32, localSlots uint32) (*coreHost
 		return nil, fmt.Errorf("core init returned %d", status)
 	}
 	h := &coreHost{
-		core: core, conn: conn, started: time.Now(), buffers: make(map[uint64][]byte),
+		core: core, conn: conn, generation: connGen, started: time.Now(), buffers: make(map[uint64][]byte),
 		receiveBuffers: make(map[uint64][]byte), results: make(map[uint32]uint32),
 	}
 	return h, nil
 }
 
+func reconnectCoreHost(previous *coreHost, conn net.Conn, generation uint32, fragmented bool) *coreHost {
+	return &coreHost{
+		core: previous.core, conn: conn, generation: generation, started: time.Now(), now: previous.now,
+		buffers: previous.buffers, receiveBuffers: previous.receiveBuffers, receiveGen: previous.receiveGen,
+		results: make(map[uint32]uint32), fragmented: fragmented,
+	}
+}
+
 func (h *coreHost) start() error {
-	return h.step(abiEvent{kind: abi.EventAttach, slot: connSlot, gen: connGen})
+	return h.step(abiEvent{kind: abi.EventAttach, slot: connSlot, gen: h.generation})
 }
 
 func (h *coreHost) step(events ...abiEvent) error {
@@ -122,7 +142,11 @@ func (h *coreHost) step(events ...abiEvent) error {
 		binary.LittleEndian.PutUint32(rec[abi.RecordKind:], event.kind)
 		binary.LittleEndian.PutUint32(rec[abi.RecordOperationID:], event.op)
 		binary.LittleEndian.PutUint32(rec[abi.RecordConnectionSlot:], connSlot)
-		binary.LittleEndian.PutUint32(rec[abi.RecordGeneration:], connGen)
+		generation := h.generation
+		if event.gen != 0 {
+			generation = event.gen
+		}
+		binary.LittleEndian.PutUint32(rec[abi.RecordGeneration:], generation)
 		binary.LittleEndian.PutUint32(rec[abi.RecordLocalChannelID:], event.channel)
 		if len(event.meta) > 0 {
 			if len(metadata) > abi.CapacityInputMetadata-len(event.meta) {
@@ -169,6 +193,7 @@ func (h *coreHost) step(events ...abiEvent) error {
 		h.addTrace(fmt.Sprintf("step action kind=%d op=%d metadata=%d", actions[i].kind, actions[i].op, n))
 	}
 	for _, action := range actions {
+		h.actionCount++
 		if action.kind == abi.ActionWriteFrame || action.kind == abi.ActionWriteDataFrame {
 			h.pendingWrites = append(h.pendingWrites, action)
 		} else if isReadAction(action.kind) {
@@ -336,6 +361,18 @@ func (a abiAction) payloadBytes() uint32 {
 }
 
 func (h *coreHost) readAction(action abiAction) error {
+	if h.staleBeforeRead != nil && action.kind == abi.ActionReadHeader {
+		stale := *h.staleBeforeRead
+		h.staleBeforeRead = nil
+		before := h.actionCount
+		if err := h.step(stale); err != nil {
+			return fmt.Errorf("submit stale payload completion: %w", err)
+		}
+		h.staleIgnored = h.actionCount == before
+		if !h.staleIgnored {
+			return errors.New("stale payload completion produced actions on the replacement connection")
+		}
+	}
 	switch action.kind {
 	case abi.ActionReadHeader, abi.ActionReadHello, abi.ActionReadDeclaration, abi.ActionReadDataMetadata:
 		if len(action.meta) < abi.ActionReadHeaderSize {
@@ -348,7 +385,7 @@ func (h *coreHost) readAction(action abiAction) error {
 		data := make([]byte, want)
 		h.addTrace(fmt.Sprintf("read start kind=%d op=%d requested=%d", action.kind, action.op, want))
 		if err := h.readExact(data); err != nil {
-			return fmt.Errorf("read kind=%d op=%d requested=%d: %w", action.kind, action.op, want, err)
+			return h.settleReadFailure(err, action)
 		}
 		h.addTrace(fmt.Sprintf("read complete kind=%d op=%d bytes=%d", action.kind, action.op, len(data)))
 		if action.kind == abi.ActionReadHeader {
@@ -394,8 +431,19 @@ func (h *coreHost) readAction(action abiAction) error {
 		if uint64(offset)+uint64(want) > uint64(capacity) {
 			return errors.New("payload request exceeds buffer")
 		}
-		if err := h.readExact(buf[int(offset):int(offset+want)]); err != nil {
-			return fmt.Errorf("payload read op=%d requested=%d: %w", action.op, want, err)
+		bytesRead, readErr := h.readExactCount(buf[int(offset):int(offset+want)])
+		if readErr != nil {
+			h.incompleteRead = &incompleteRead{
+				operation: action.op, capacity: capacity, slot: slot, generation: gen, offset: offset,
+				wanted: want, bytesRead: uint32(bytesRead),
+			}
+			delete(h.receiveBuffers, bufferKey(slot, gen))
+			h.receiveCanceled = append(h.receiveCanceled, bufferKey(slot, gen))
+			if h.receiveHandle == bufferKey(slot, gen) {
+				h.receiveHandle = 0
+				h.receiveActive = false
+			}
+			return h.settleReadFailure(readErr, action)
 		}
 		h.rxFrame = append(h.rxFrame, buf[int(offset):int(offset+want)]...)
 		meta := make([]byte, abi.EventPayloadCompleteSize)
@@ -421,6 +469,7 @@ func (h *coreHost) readAction(action abiAction) error {
 		}
 		return nil
 	case abi.ActionPeerClosed:
+		h.peerClosed = true
 		return nil
 	case abi.ActionDeliver:
 		h.deliveries++
@@ -494,12 +543,18 @@ func (h *coreHost) readAction(action abiAction) error {
 }
 
 func (h *coreHost) readExact(dst []byte) error {
+	_, err := h.readExactCount(dst)
+	return err
+}
+
+func (h *coreHost) readExactCount(dst []byte) (int, error) {
 	chunkIndex := 0
 	chunkLimits := []int{1, 3, 5}
 	if h.fragmented {
 		chunkLimits = []int{4_093, 3, 1}
 	}
-	for offset := 0; offset < len(dst); {
+	offset := 0
+	for offset < len(dst) {
 		limit := chunkLimits[chunkIndex%len(chunkLimits)]
 		chunkIndex++
 		end := offset + limit
@@ -508,14 +563,32 @@ func (h *coreHost) readExact(dst []byte) error {
 		}
 		n, err := io.ReadFull(h.conn, dst[offset:end])
 		if err != nil {
-			return err
+			return offset + n, err
 		}
 		if n == 0 {
-			return io.ErrNoProgress
+			return offset, io.ErrNoProgress
 		}
 		offset += n
 	}
-	return nil
+	return offset, nil
+}
+
+func (h *coreHost) settleReadFailure(readErr error, action abiAction) error {
+	reason := uint32(abi.CloseReadError)
+	if errors.Is(readErr, io.ErrUnexpectedEOF) || errors.Is(readErr, io.EOF) && action.kind != abi.ActionReadHeader {
+		reason = abi.CloseTruncated
+	} else if errors.Is(readErr, io.EOF) {
+		reason = abi.CloseEof
+	}
+	h.pendingReads = nil
+	h.pendingWrites = nil
+	h.pendingEvents = nil
+	h.pendingSends = nil
+	if err := h.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return fmt.Errorf("close failed loopback transport: %w", err)
+	}
+	h.addTrace(fmt.Sprintf("transport closed after read kind=%d op=%d reason=%d", action.kind, action.op, reason))
+	return h.step(abiEvent{kind: abi.EventTransportClosed, meta: u32(reason)})
 }
 
 func (h *coreHost) send(expectAccepted bool, generation uint32, parts ...string) error {
@@ -595,7 +668,9 @@ func (h *coreHost) markFrame() error {
 	}
 	h.credits++
 	if h.fragmented {
-		h.closeRequested = true
+		if !h.keepConnectionOpen {
+			h.closeRequested = true
+		}
 		return nil
 	}
 	if h.credits == 1 {

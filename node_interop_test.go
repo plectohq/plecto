@@ -46,7 +46,16 @@ func startNode(t *testing.T, ln net.Listener, fragmented bool) nodePeer {
 	if fragmented {
 		args = append(args, "--fragmented")
 	}
-	child := exec.Command("node", args...)
+	p, err := spawn(t, ln == nil, 10*time.Second, "node", args...)
+	noErr(t, err)
+	return p
+}
+
+// spawn starts a peer process. A listening peer must print its address within wait, or spawn kills it and fails.
+// Cleanup always reaps the process, including when startup fails.
+func spawn(t *testing.T, listens bool, wait time.Duration, name string, args ...string) (nodePeer, error) {
+	t.Helper()
+	child := exec.Command(name, args...)
 	out, err := child.StdoutPipe()
 	noErr(t, err)
 	var errs strings.Builder
@@ -55,34 +64,51 @@ func startNode(t *testing.T, ln net.Listener, fragmented bool) nodePeer {
 	exited := make(chan struct{})
 	kill := func() { _ = child.Process.Kill() }
 	t.Cleanup(func() { kill(); <-exited })
-	rd := bufio.NewReader(out)
-	p := nodePeer{kill: kill}
-	if ln == nil {
-		line, err := rd.ReadString('\n')
-		noErr(t, err)
-		var ready struct {
-			Host string
-			Port int
-		}
-		noErr(t, json.Unmarshal([]byte(line), &ready))
-		p.addr = net.JoinHostPort(ready.Host, fmt.Sprint(ready.Port))
-	}
-	res := make(chan nodeResult, 1)
-	p.result = res
-	go func() {
+	ready, res := make(chan string, 1), make(chan nodeResult, 1)
+	go func() { // the only reader of stdout, started before anything else can fail
+		rd := bufio.NewReader(out)
 		var r nodeResult
-		line, err := rd.ReadString('\n')
+		var line string
+		var err error
+		for i := 0; i < 2 && err == nil; i++ {
+			if line, err = rd.ReadString('\n'); err == nil && i == 0 && listens {
+				ready <- line
+				continue
+			}
+			break
+		}
 		_ = child.Wait() // after the last read; stderr is complete once the process is reaped
 		close(exited)
 		if err == nil {
 			err = json.Unmarshal([]byte(line), &r)
 		} else {
-			err = fmt.Errorf("no result: %v; stderr=%s", err, errs.String())
+			err = fmt.Errorf("no output line: %v; stderr=%q", err, errs.String())
 		}
 		r.err = err
 		res <- r
 	}()
-	return p
+	p := nodePeer{kill: kill, result: res}
+	if !listens {
+		return p, nil
+	}
+	select {
+	case line := <-ready:
+		var addr struct {
+			Host string
+			Port int
+		}
+		if err := json.Unmarshal([]byte(line), &addr); err != nil {
+			return p, err
+		}
+		p.addr = net.JoinHostPort(addr.Host, fmt.Sprint(addr.Port))
+		return p, nil
+	case r := <-res:
+		return p, fmt.Errorf("the peer ended before it listened: %v", r.err)
+	case <-time.After(wait):
+		kill()
+		<-exited
+		return p, fmt.Errorf("the peer did not report an address within %v; stderr=%q", wait, errs.String())
+	}
 }
 
 // tapConn closes reached once the Conn has read target bytes. The Node peer fails if its socket closes while it
@@ -187,6 +213,7 @@ func TestNodePeerDialsGo(t *testing.T) {
 	noErr(t, err)
 	defer ln.Close()
 	p := startNode(t, ln, false)
+	noErr(t, ln.(*net.TCPListener).SetDeadline(time.Now().Add(10*time.Second)))
 	nc, err := ln.Accept()
 	noErr(t, err)
 	c, tap := newConn(t, ctx, nc, smallBytes)
@@ -252,4 +279,18 @@ func TestPeerLossThenReconnect(t *testing.T) {
 	smallExchange(t, ctx, c2, tap)
 	noErr(t, c2.Close())
 	checkSmall(t, outcome(t, second))
+}
+
+// A peer that never reports an address, or ends first, fails startup promptly instead of hanging the test.
+func TestStartupFailuresAreBounded(t *testing.T) {
+	start := time.Now()
+	if _, err := spawn(t, true, 300*time.Millisecond, "sleep", "30"); err == nil || !strings.Contains(err.Error(), "did not report") {
+		t.Fatalf("a silent peer: error %v, want the missing-address timeout", err)
+	}
+	if _, err := spawn(t, true, 10*time.Second, "sh", "-c", "echo boom >&2; exit 3"); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("a peer that exits at once: error %v, want its stderr", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("startup failures took %v, want well under the 10 s bound", time.Since(start))
+	}
 }

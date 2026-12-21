@@ -42,13 +42,15 @@ type peerResult struct {
 		Slot       uint32 `json:"slot"`
 		Generation uint32 `json:"generation"`
 	} `json:"releaseHandles"`
-	DataFrames         []string         `json:"dataFrames"`
-	SentDataFrames     []string         `json:"sentDataFrames"`
-	SendAccepted       bool             `json:"sendAccepted"`
-	SendLocalDone      []sendCompletion `json:"sendLocalDone"`
-	SendLifecycle      []string         `json:"sendLifecycle"`
-	WriteLifecycle     []string         `json:"writeLifecycle"`
-	SendReleaseHandles []struct {
+	DataFrames            []string         `json:"dataFrames"`
+	SentDataFrames        []string         `json:"sentDataFrames"`
+	DataWireOperations    []uint32         `json:"dataWireOperations"`
+	EarlyCreditOperations []uint32         `json:"earlyCreditOperations"`
+	SendAccepted          bool             `json:"sendAccepted"`
+	SendLocalDone         []sendCompletion `json:"sendLocalDone"`
+	SendLifecycle         []string         `json:"sendLifecycle"`
+	WriteLifecycle        []string         `json:"writeLifecycle"`
+	SendReleaseHandles    []struct {
 		Slot       uint32 `json:"slot"`
 		Generation uint32 `json:"generation"`
 	} `json:"sendReleaseHandles"`
@@ -355,6 +357,7 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo, fragmented bool) {
 		t.Fatal(err)
 	}
 	host.fragmented = fragmented
+	host.keepConnectionOpen = fragmented
 	if err := host.start(); err != nil {
 		t.Fatalf("Go core loopback: %v; Go trace=%q; Node stderr=%s", err, host.trace, stderr.String())
 	}
@@ -472,22 +475,44 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo, fragmented bool) {
 			t.Fatalf("Node CREDIT %d has unexpected wire fields", i)
 		}
 	}
-	writeLifecycleOK := equalStrings(result.WriteLifecycle,
-		[]string{"send_started", "read_deferred", "wire_written", "read_serviced", "credit_received", "write_complete_submitted"})
+	startCount := countString(result.WriteLifecycle, "send_started")
+	wireCount := countString(result.WriteLifecycle, "wire_written")
+	completeCount := countString(result.WriteLifecycle, "write_complete_submitted")
+	creditCount := countString(result.WriteLifecycle, "credit_received")
+	wireBeforeComplete := indexString(result.WriteLifecycle, "wire_written", false) <
+		indexString(result.WriteLifecycle, "write_complete_submitted", false)
+	completeBeforeCredit := indexString(result.WriteLifecycle, "write_complete_submitted", false) <
+		indexString(result.WriteLifecycle, "credit_received", false)
+	writeLifecycleOK := startCount == 1 && wireCount == 1 && completeCount == 1 && creditCount == 1 &&
+		wireBeforeComplete && completeBeforeCredit && len(result.EarlyCreditOperations) == 0
+	var earlyCreditMatchesFinal bool
+	var finalWireBeforeCredit bool
+	var creditBeforeFinalComplete bool
 	if fragmented {
-		writeLifecycleOK = countString(result.WriteLifecycle, "send_started") == 2 &&
-			countString(result.WriteLifecycle, "wire_written") == 2 &&
-			countString(result.WriteLifecycle, "write_complete_submitted") == 2 &&
-			countString(result.WriteLifecycle, "credit_received") == 1
+		earlyCreditMatchesFinal = len(result.DataWireOperations) == 2 &&
+			len(result.EarlyCreditOperations) == 1 &&
+			result.EarlyCreditOperations[0] == result.DataWireOperations[1]
+		finalWireBeforeCredit = indexString(result.WriteLifecycle, "wire_written", true) <
+			indexString(result.WriteLifecycle, "credit_received", false)
+		creditBeforeFinalComplete = indexString(result.WriteLifecycle, "credit_received", false) <
+			indexString(result.WriteLifecycle, "write_complete_submitted", true)
+		writeLifecycleOK = startCount == 2 && wireCount == 2 && completeCount == 2 && creditCount == 1 &&
+			finalWireBeforeCredit && creditBeforeFinalComplete && earlyCreditMatchesFinal
 	}
 	if !result.SendAccepted || len(result.SendReleaseHandles) != 1 || result.SendReleaseHandles[0].Slot != 63 ||
 		result.SendReleaseHandles[0].Generation != 1 || len(result.ReceivedCredits) != 1 ||
 		!equalSendCompletions(result.SendLocalDone, []sendCompletion{{Operation: 901, Result: 1}}) ||
 		!equalStrings(result.SendLifecycle, []string{"local_done", "release"}) ||
 		!writeLifecycleOK {
-		t.Fatalf("Node send ownership mismatch: accepted=%v done=%v releases=%+v lifecycle=%v write=%v returnedCredits=%d",
+		t.Fatalf("Node send ownership mismatch: accepted=%v done=%v releases=%+v lifecycle=%v write=%v returnedCredits=%d dataWireOps=%v earlyCreditOps=%v counts=%d/%d/%d/%d order=%v/%v/%v/%v earlyCreditMatchesFinal=%v",
 			result.SendAccepted, result.SendLocalDone, result.SendReleaseHandles, result.SendLifecycle,
-			result.WriteLifecycle, len(result.ReceivedCredits))
+			result.WriteLifecycle, len(result.ReceivedCredits), result.DataWireOperations,
+			result.EarlyCreditOperations, startCount, wireCount, completeCount, creditCount,
+			wireBeforeComplete, completeBeforeCredit, finalWireBeforeCredit, creditBeforeFinalComplete,
+			earlyCreditMatchesFinal)
+	}
+	if fragmented && !host.peerClosed {
+		t.Fatal("fragmented loopback ended without the peer closing after settlement")
 	}
 	nodeInbound, err := base64.StdEncoding.DecodeString(result.SentDataFrames[0])
 	if err != nil {
@@ -547,6 +572,23 @@ func countString(values []string, want string) int {
 		}
 	}
 	return count
+}
+
+func indexString(values []string, want string, last bool) int {
+	if last {
+		for index := len(values) - 1; index >= 0; index-- {
+			if values[index] == want {
+				return index
+			}
+		}
+		return -1
+	}
+	for index, value := range values {
+		if value == want {
+			return index
+		}
+	}
+	return -1
 }
 
 func decodeFrames(encoded []string) ([][]byte, error) {

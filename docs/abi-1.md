@@ -29,6 +29,9 @@ After HELLO the core accepts DECLARE frames and one READY. Each DECLARE header r
 The core records the credit limits and case-sensitive channel name by remote receive ID. Invalid limits,
 names, duplicate IDs or duplicate names abort that connection. READY emits the remote manifest completion
 signal. Connection readiness also requires issuing local READY.
+Incoming DATA uses the receiver's local channel ID. Incoming CREDIT uses the
+peer's declared ID for the matching channel name, which the core maps to its
+local channel.
 
 Local configuration starts with the connection slot limit and declaration count as ABI words.
 Each declaration has its channel ID, byte window, slot window, message limit and name byte length,
@@ -47,8 +50,12 @@ part count, payload total and local message limit before it issues the payload a
 the requested span and reads the application bytes outside ABI memory. An all-empty message requests zero bytes.
 The host reports payload completion using the pending operation and a generation-checked buffer handle.
 The resulting delivery contains that handle, the total byte count and the ordered part lengths. The core
-pauses new DATA reads on the connection while this delivery is outstanding. Release consumes the delivery
-operation once, emits the corresponding buffer release and resumes reads on an open connection.
+keeps at most one application-held delivery per channel. It can continue reading other channels while a
+delivery is held. If the next DATA header starts another message on a channel with a held delivery, the
+core retains that bounded header and waits for that channel's release before reading its body. Release
+consumes the delivery operation once, emits the matching buffer release and returns that channel's credit.
+After peer closure, each held delivery remains readable until its own release; the aggregate receive
+reservation remains held until every delivery on the connection is released.
 
 A transport-closed event confirms that the host has settled its stream operations. The host discards
 buffers for canceled payload reads. A completed delivery remains readable after peer loss and can be

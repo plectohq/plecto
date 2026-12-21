@@ -5,7 +5,7 @@
 static uint8_t memory[PLECTO_ABI_MEMORY_SIZE];
 enum phase {
     HELLO_HEADER, HELLO_BODY, MANIFEST_HEADER, DECLARATION_BODY, REMOTE_READY,
-    DATA_HEADER, DATA_PREFIX, DATA_LENGTHS, DATA_PAYLOAD, DATA_DELIVERED, CREDIT_BODY, CREDIT_WAIT_WRITE,
+    DATA_HEADER, DATA_PREFIX, DATA_LENGTHS, DATA_PAYLOAD, DATA_WAIT_DELIVERY, CREDIT_BODY, CREDIT_WAIT_WRITE,
     ABORTED, CLOSED
 };
 
@@ -28,6 +28,7 @@ struct assembly {
     uint32_t part_lengths[MAX_PARTS];
     uint32_t buffer_slot;
     uint32_t buffer_generation;
+    uint32_t delivery_operation;
     uint32_t timer_operation;
     uint64_t deadline;
     uint8_t active;
@@ -106,12 +107,10 @@ struct connection {
     uint32_t payload_last;
     uint32_t payload_operation;
     uint32_t payload_size;
-    uint32_t buffer_slot;
-    uint32_t buffer_generation;
-    uint32_t delivery_operation;
     uint8_t receive_reserved;
     uint64_t assembly_reserved_bytes;
     struct assembly assemblies[MAX_CHANNELS];
+    uint8_t pending_data_header[PLECTO_ABI_WIRE_HEADER_BYTES];
     uint64_t negotiation_deadline;
     uint32_t abort_reason;
 };
@@ -332,6 +331,38 @@ static int valid_signal(const struct connection *conn, const uint8_t *event, uin
            record_word(event, PLECTO_ABI_RECORD_METADATA_OFFSET) == 0;
 }
 
+static uint32_t delivery_count(const struct connection *conn) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
+        count += conn->assemblies[i].delivery_operation != 0;
+    }
+    return count;
+}
+
+static int has_delivery(const struct connection *conn, uint32_t operation) {
+    if (operation == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
+        if (conn->assemblies[i].delivery_operation == operation) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static struct assembly *delivery_by_operation(struct connection *conn, uint32_t operation) {
+    if (operation == 0) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < MAX_CHANNELS; i++) {
+        if (conn->assemblies[i].delivery_operation == operation) {
+            return &conn->assemblies[i];
+        }
+    }
+    return 0;
+}
+
 static int overlaps_prior(uint32_t index, const uint8_t *event) {
     uint32_t start = record_word(event, PLECTO_ABI_RECORD_METADATA_OFFSET);
     uint32_t end = start + record_word(event, PLECTO_ABI_RECORD_METADATA_BYTES);
@@ -390,7 +421,7 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes, uint64_t now) {
         }
         switch (kind) {
         case PLECTO_ABI_EVENT_ATTACH:
-            if ((conn->generation != 0 && (conn->phase != CLOSED || conn->delivery_operation != 0)) ||
+            if ((conn->generation != 0 && (conn->phase != CLOSED || delivery_count(conn) != 0)) ||
                 record_word(event, PLECTO_ABI_RECORD_GENERATION) <= conn->generation ||
                 now > UINT64_MAX - negotiation_timeout ||
                 record_word(event, PLECTO_ABI_RECORD_OPERATION_ID) != 0 ||
@@ -427,7 +458,8 @@ static int valid_events(uint32_t count, uint32_t metadata_bytes, uint64_t now) {
             }
             break;
         case PLECTO_ABI_EVENT_DELIVERY_RELEASED:
-            if (conn->delivery_operation == 0 || !valid_signal(conn, event, conn->delivery_operation)) {
+            if (!has_delivery(conn, record_word(event, PLECTO_ABI_RECORD_OPERATION_ID)) ||
+                !valid_signal(conn, event, record_word(event, PLECTO_ABI_RECORD_OPERATION_ID))) {
                 return 0;
             }
             break;
@@ -603,7 +635,7 @@ static int reserve_receive(struct connection *conn) {
 }
 
 static void release_receive(struct connection *conn) {
-    if (conn->receive_reserved && conn->phase == CLOSED && conn->delivery_operation == 0) {
+    if (conn->receive_reserved && conn->phase == CLOSED && delivery_count(conn) == 0) {
         receive_used.payload -= peer_receive.payload;
         receive_used.slots -= peer_receive.slots;
         receive_used.metadata -= peer_receive.metadata;
@@ -1167,7 +1199,17 @@ static int data_header(uint32_t slot, const uint8_t *header) {
     uint32_t flags = type_flags & 3u;
     struct assembly *assembly = &conn->assemblies[channel - 1];
     if ((flags & 1u) != 0) {
-        if (assembly->active || size < 8) {
+        if (size < 8) {
+            return 0;
+        }
+        if (assembly->delivered) {
+            for (uint32_t i = 0; i < PLECTO_ABI_WIRE_HEADER_BYTES; i++) {
+                conn->pending_data_header[i] = header[i];
+            }
+            conn->phase = DATA_WAIT_DELIVERY;
+            return 1;
+        }
+        if (assembly->active) {
             return 0;
         }
     } else if (!assembly->active || size == 0) {
@@ -1379,7 +1421,7 @@ static void complete_read(uint32_t slot, const uint8_t *payload) {
         break;
     case REMOTE_READY:
     case DATA_PAYLOAD:
-    case DATA_DELIVERED:
+    case DATA_WAIT_DELIVERY:
     case CREDIT_WAIT_WRITE:
     case ABORTED:
     case CLOSED:
@@ -1400,10 +1442,7 @@ static void complete_payload(uint32_t slot, const uint8_t *payload) {
     assembly->received_bytes += conn->payload_size;
     conn->payload_operation = 0;
     if (conn->payload_last) {
-        conn->buffer_slot = assembly->buffer_slot;
-        conn->buffer_generation = assembly->buffer_generation;
-        conn->phase = DATA_DELIVERED;
-        conn->delivery_operation = ++last_operation;
+        assembly->delivery_operation = ++last_operation;
         assembly->active = 0;
         assembly->delivered = 1;
         uint32_t timer = assembly->timer_operation;
@@ -1411,32 +1450,38 @@ static void complete_payload(uint32_t slot, const uint8_t *payload) {
         emit_assembly_deadline(slot, channel, timer, 0);
 
         uint8_t metadata[PLECTO_ABI_ACTION_DELIVER_MAX_PAYLOAD_BYTES];
-        write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_BUFFER_SLOT, conn->buffer_slot);
-        write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_BUFFER_GENERATION, conn->buffer_generation);
+        write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_BUFFER_SLOT, assembly->buffer_slot);
+        write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_BUFFER_GENERATION, assembly->buffer_generation);
         write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_PAYLOAD_BYTES, assembly->total_bytes);
         write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_PART_COUNT, assembly->part_count);
         for (uint32_t i = 0; i < assembly->part_count; i++) {
             write_u32(metadata + PLECTO_ABI_ACTION_DELIVER_SIZE + i * 4, assembly->part_lengths[i]);
         }
-        emit(PLECTO_ABI_ACTION_DELIVER, slot, conn->delivery_operation, channel, metadata,
+        emit(PLECTO_ABI_ACTION_DELIVER, slot, assembly->delivery_operation, channel, metadata,
              PLECTO_ABI_ACTION_DELIVER_SIZE + assembly->part_count * 4);
+        conn->phase = DATA_HEADER;
+        emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
     } else {
         conn->phase = DATA_HEADER;
         emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
     }
 }
 
-static void release_delivery(uint32_t slot) {
+static void release_delivery(uint32_t slot, uint32_t operation) {
     struct connection *conn = &connections[slot];
+    struct assembly *assembly = delivery_by_operation(conn, operation);
+    if (assembly == 0) {
+        abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
+        return;
+    }
+    uint32_t index = (uint32_t)(assembly - conn->assemblies);
     uint8_t metadata[PLECTO_ABI_ACTION_RELEASE_BUFFER_SIZE];
-    write_u32(metadata + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_SLOT, conn->buffer_slot);
-    write_u32(metadata + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_GENERATION, conn->buffer_generation);
-    conn->delivery_operation = 0;
-    conn->buffer_generation = 0;
-    struct assembly *assembly = &conn->assemblies[conn->data_channel - 1];
+    write_u32(metadata + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_SLOT, assembly->buffer_slot);
+    write_u32(metadata + PLECTO_ABI_ACTION_RELEASE_BUFFER_BUFFER_GENERATION, assembly->buffer_generation);
+    assembly->delivery_operation = 0;
+    assembly->buffer_generation = 0;
     if (assembly->delivered) {
         if (conn->phase != CLOSED && conn->phase != ABORTED) {
-            uint32_t index = conn->data_channel - 1;
             uint64_t bytes = assembly->total_bytes;
             uint64_t in_flight_bytes = conn->write_phase == WRITE_CREDIT && conn->write_credit_channel == index + 1
                                            ? conn->write_credit_bytes
@@ -1470,8 +1515,14 @@ static void release_delivery(uint32_t slot) {
         if (conn->phase != ABORTED) {
             start_credit_write(slot);
             if (conn->phase != ABORTED) {
-                conn->phase = DATA_HEADER;
-                emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
+                if (conn->phase == DATA_WAIT_DELIVERY) {
+                    conn->phase = DATA_HEADER;
+                    if (!data_header(slot, conn->pending_data_header)) {
+                        abort_stream(slot, PLECTO_ABI_CLOSE_PROTOCOL);
+                    }
+                } else if (conn->phase == DATA_HEADER && conn->operation == 0) {
+                    emit_read(PLECTO_ABI_ACTION_READ_HEADER, slot, PLECTO_ABI_WIRE_HEADER_BYTES);
+                }
             }
         }
     }
@@ -1481,7 +1532,8 @@ static void transport_closed(uint32_t slot, uint32_t reason) {
     struct connection *conn = &connections[slot];
     if (conn->phase == ABORTED) {
         reason = conn->abort_reason;
-    } else if (reason == PLECTO_ABI_CLOSE_EOF && conn->phase != DATA_HEADER && conn->phase != DATA_DELIVERED) {
+    } else if (reason == PLECTO_ABI_CLOSE_EOF && conn->phase != DATA_HEADER &&
+               conn->phase != DATA_WAIT_DELIVERY) {
         reason = PLECTO_ABI_CLOSE_TRUNCATED;
     }
     conn->operation = 0;
@@ -1616,7 +1668,7 @@ static void apply(uint32_t index) {
         start_send_write(slot);
         break;
     case PLECTO_ABI_EVENT_DELIVERY_RELEASED:
-        release_delivery(slot);
+        release_delivery(slot, record_word(event, PLECTO_ABI_RECORD_OPERATION_ID));
         break;
     case PLECTO_ABI_EVENT_TRANSPORT_CLOSED:
         transport_closed(slot, read_u32(input_bytes(event) + PLECTO_ABI_EVENT_TRANSPORT_CLOSED_REASON));

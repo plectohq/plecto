@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/plectohq/plecto/internal/abi"
 )
 
 type peerReady struct {
@@ -40,17 +42,22 @@ type peerResult struct {
 		Slot       uint32 `json:"slot"`
 		Generation uint32 `json:"generation"`
 	} `json:"releaseHandles"`
-	DataFrames         []string `json:"dataFrames"`
-	SentDataFrames     []string `json:"sentDataFrames"`
-	SendAccepted       bool     `json:"sendAccepted"`
-	SendLocalDone      []uint32 `json:"sendLocalDone"`
-	SendLifecycle      []string `json:"sendLifecycle"`
-	WriteLifecycle     []string `json:"writeLifecycle"`
+	DataFrames         []string         `json:"dataFrames"`
+	SentDataFrames     []string         `json:"sentDataFrames"`
+	SendAccepted       bool             `json:"sendAccepted"`
+	SendLocalDone      []sendCompletion `json:"sendLocalDone"`
+	SendLifecycle      []string         `json:"sendLifecycle"`
+	WriteLifecycle     []string         `json:"writeLifecycle"`
 	SendReleaseHandles []struct {
 		Slot       uint32 `json:"slot"`
 		Generation uint32 `json:"generation"`
 	} `json:"sendReleaseHandles"`
 	LiveBuffers int `json:"liveBuffers"`
+}
+
+type sendCompletion struct {
+	Operation uint32 `json:"operation"`
+	Result    uint32 `json:"result"`
 }
 
 type lockedLog struct {
@@ -88,6 +95,175 @@ func TestGeneratedGoNodeLoopback(t *testing.T) {
 			runGeneratedGoNodeLoopback(t, test.nodeDialsGo, test.fragmented)
 		})
 	}
+}
+
+func TestGeneratedGoNodePeerLossReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	wasm := filepath.Join("..", "coregen", "core.wasm")
+
+	firstPeer, firstReady := startNodeListener(t, ctx, wasm, "--fragmented", "--abort-first")
+	firstConn := dialNodeListener(t, firstReady)
+	if err := firstConn.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	firstHost, err := newCoreHost(firstConn, 20_000, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstHost.fragmented = true
+	firstHost.keepConnectionOpen = true
+	if err := firstHost.start(); err != nil {
+		t.Fatalf("first Go core connection: %v; Go trace=%q; Node stderr=%s",
+			err, firstHost.trace, firstPeer.stderr.String())
+	}
+	firstResult := readNodeResult(t, firstPeer, 128*1024)
+	if !firstHost.peerClosed || firstHost.incompleteRead == nil ||
+		firstHost.incompleteRead.bytesRead == 0 ||
+		firstHost.incompleteRead.bytesRead+1 != firstHost.incompleteRead.wanted {
+		t.Fatalf("FIRST payload did not end partway through its read: closed=%v read=%+v",
+			firstHost.peerClosed, firstHost.incompleteRead)
+	}
+	oldRead := firstHost.incompleteRead
+	oldBuffer := bufferKey(oldRead.slot, oldRead.generation)
+	if len(firstHost.receiveAllocations) != 1 || firstHost.receiveAllocations[0] != oldBuffer ||
+		len(firstHost.receiveCanceled) != 1 || firstHost.receiveCanceled[0] != oldBuffer ||
+		len(firstHost.receiveBuffers) != 0 || len(firstHost.buffers) != 0 {
+		t.Fatalf("truncated FIRST buffer was not retired once: allocated=%v canceled=%v receiveLive=%d sendLive=%d",
+			firstHost.receiveAllocations, firstHost.receiveCanceled, len(firstHost.receiveBuffers), len(firstHost.buffers))
+	}
+	if len(firstResult.Deliveries) != 1 || !equalStrings(firstResult.Deliveries[0].Parts, fragmentedParts()) ||
+		firstResult.LiveBuffers != 0 || !firstResult.SendAccepted ||
+		!equalSendCompletions(firstResult.SendLocalDone, []sendCompletion{{Operation: 901, Result: 2}}) ||
+		!equalStrings(firstResult.SendLifecycle, []string{"local_done", "release"}) ||
+		len(firstResult.SendReleaseHandles) != 1 || len(firstResult.SentDataFrames) != 1 ||
+		countString(firstResult.WriteLifecycle, "wire_truncated") != 1 ||
+		firstHost.credits != 1 || firstHost.localDone != 1 || firstHost.releases != 1 {
+		t.Fatalf("Node did not settle the interrupted send: deliveries=%d live=%d accepted=%v done=%v lifecycle=%v writes=%v",
+			len(firstResult.Deliveries), firstResult.LiveBuffers, firstResult.SendAccepted,
+			firstResult.SendLocalDone, firstResult.SendLifecycle, firstResult.WriteLifecycle)
+	}
+	incompleteFrame, err := base64.StdEncoding.DecodeString(firstResult.SentDataFrames[0])
+	if err != nil || len(incompleteFrame) < 12 || incompleteFrame[3]&1 == 0 || incompleteFrame[3]&2 != 0 ||
+		int(binary.BigEndian.Uint32(incompleteFrame[8:12])) != len(incompleteFrame)-12 {
+		t.Fatalf("Node did not close during an incomplete FIRST message: err=%v", err)
+	}
+
+	secondPeer, secondReady := startNodeListener(t, ctx, wasm)
+	secondConn := dialNodeListener(t, secondReady)
+	if err := secondConn.SetDeadline(time.Now().Add(8 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	secondHost := reconnectCoreHost(firstHost, secondConn, connGen+1, false)
+	late := make([]byte, abi.EventPayloadCompleteSize)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteBufferCapacityBytes:], oldRead.capacity)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteBufferSlot:], oldRead.slot)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteBufferGeneration:], oldRead.generation)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteBufferOffset:], oldRead.offset)
+	binary.LittleEndian.PutUint32(late[abi.EventPayloadCompleteWrittenBytes:], oldRead.wanted)
+	secondHost.staleBeforeRead = &abiEvent{kind: abi.EventPayloadComplete, op: oldRead.operation, gen: connGen, meta: late}
+	if err := secondHost.start(); err != nil {
+		t.Fatalf("replacement Go core connection: %v; Go trace=%q; Node stderr=%s",
+			err, secondHost.trace, secondPeer.stderr.String())
+	}
+	secondResult := readNodeResult(t, secondPeer, 16*1024)
+	if !secondHost.staleIgnored || secondHost.staleBeforeRead != nil || secondHost.generation != connGen+1 {
+		t.Fatalf("stale completion was not isolated from the replacement: ignored=%v pending=%v generation=%d",
+			secondHost.staleIgnored, secondHost.staleBeforeRead != nil, secondHost.generation)
+	}
+	if len(secondHost.receiveParts) != 1 || !equalStrings(secondHost.receiveParts[0], []string{"up", ""}) ||
+		len(secondHost.receiveAllocations) != 1 || len(secondHost.receiveReleases) != 1 ||
+		secondHost.receiveAllocations[0] != secondHost.receiveReleases[0] ||
+		uint32(secondHost.receiveAllocations[0]>>32) != uint32(oldBuffer>>32) ||
+		uint32(secondHost.receiveAllocations[0]) != uint32(oldBuffer)+1 {
+		t.Fatalf("replacement delivery or buffer reuse mismatch: parts=%v allocated=%v released=%v",
+			secondHost.receiveParts, secondHost.receiveAllocations, secondHost.receiveReleases)
+	}
+	if len(secondResult.Deliveries) != 2 || secondResult.LiveBuffers != 0 || len(secondHost.buffers) != 0 ||
+		!equalSendCompletions(secondResult.SendLocalDone, []sendCompletion{{Operation: 901, Result: 1}}) ||
+		len(secondHost.receiveBuffers) != 0 || secondHost.localDone != 2 || secondHost.releases != 3 {
+		t.Fatalf("replacement connection did not complete cleanly: node deliveries=%d live=%d go done=%d releases=%d buffers=%d/%d",
+			len(secondResult.Deliveries), secondResult.LiveBuffers, secondHost.localDone, secondHost.releases,
+			len(secondHost.buffers), len(secondHost.receiveBuffers))
+	}
+}
+
+type nodeListener struct {
+	child  *exec.Cmd
+	reader *bufio.Reader
+	stderr *lockedLog
+	waited bool
+}
+
+func startNodeListener(t *testing.T, ctx context.Context, wasm string, flags ...string) (*nodeListener, peerReady) {
+	t.Helper()
+	args := append([]string{"testdata/node_peer.mjs", wasm}, flags...)
+	child := exec.CommandContext(ctx, "node", args...)
+	stdout, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := &lockedLog{}
+	child.Stderr = stderr
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	peer := &nodeListener{child: child, reader: bufio.NewReader(stdout), stderr: stderr}
+	t.Cleanup(func() {
+		if peer.waited {
+			return
+		}
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	line, err := readBoundedLine(peer.reader, 4096)
+	if err != nil {
+		t.Fatalf("Node child did not report its listener: %v; stderr=%s", err, stderr.String())
+	}
+	var ready peerReady
+	if err := json.Unmarshal([]byte(line), &ready); err != nil {
+		t.Fatalf("invalid Node listener record: %v", err)
+	}
+	if ready.Host != "127.0.0.1" || ready.Port < 1 || ready.Port > 65535 {
+		t.Fatalf("Node listener is not bounded loopback: %#v", ready)
+	}
+	return peer, ready
+}
+
+func dialNodeListener(t *testing.T, ready peerReady) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ready.Host, fmt.Sprint(ready.Port)), time.Second)
+	if err != nil {
+		t.Fatalf("dial Node loopback listener: %v", err)
+	}
+	if !conn.LocalAddr().(*net.TCPAddr).IP.IsLoopback() || !conn.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() {
+		_ = conn.Close()
+		t.Fatal("loopback connection resolved to a non-loopback address")
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("close loopback connection: %v", err)
+		}
+	})
+	return conn
+}
+
+func readNodeResult(t *testing.T, peer *nodeListener, limit int) peerResult {
+	t.Helper()
+	line, err := readBoundedLine(peer.reader, limit)
+	if err != nil {
+		t.Fatalf("Node result record missing: %v; stderr=%s", err, peer.stderr.String())
+	}
+	if err := peer.child.Wait(); err != nil {
+		peer.waited = true
+		t.Fatalf("Node peer failed: %v; stderr=%s", err, peer.stderr.String())
+	}
+	peer.waited = true
+	var result peerResult
+	if err := json.Unmarshal([]byte(line), &result); err != nil {
+		t.Fatalf("invalid Node result record: %v", err)
+	}
+	return result
 }
 
 func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo, fragmented bool) {
@@ -306,7 +482,7 @@ func runGeneratedGoNodeLoopback(t *testing.T, nodeDialsGo, fragmented bool) {
 	}
 	if !result.SendAccepted || len(result.SendReleaseHandles) != 1 || result.SendReleaseHandles[0].Slot != 63 ||
 		result.SendReleaseHandles[0].Generation != 1 || len(result.ReceivedCredits) != 1 ||
-		!equalUint32s(result.SendLocalDone, []uint32{901}) ||
+		!equalSendCompletions(result.SendLocalDone, []sendCompletion{{Operation: 901, Result: 1}}) ||
 		!equalStrings(result.SendLifecycle, []string{"local_done", "release"}) ||
 		!writeLifecycleOK {
 		t.Fatalf("Node send ownership mismatch: accepted=%v done=%v releases=%+v lifecycle=%v write=%v returnedCredits=%d",
@@ -463,7 +639,7 @@ func equalStrings(got, want []string) bool {
 	return true
 }
 
-func equalUint32s(got, want []uint32) bool {
+func equalSendCompletions(got, want []sendCompletion) bool {
 	if len(got) != len(want) {
 		return false
 	}

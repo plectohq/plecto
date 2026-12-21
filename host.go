@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/plectohq/plecto/internal/abi"
@@ -52,8 +53,7 @@ type command struct {
 
 type sendReq struct {
 	ctx      context.Context
-	buf      []byte
-	lengths  []uint32
+	pl       *payload // shared with the requests for the other recipients of the same message
 	reply    chan error
 	op       uint32
 	slot     uint32
@@ -85,17 +85,140 @@ func sendSize(parts [][]byte, limit uint32) (uint64, error) {
 	return total, nil
 }
 
-// newSendReq copies parts. The caller has already taken total plus sendOverhead bytes from the budget.
-func newSendReq(ctx context.Context, parts [][]byte, total uint64, chIdx int) *sendReq {
-	r := &sendReq{
-		ctx: ctx, buf: make([]byte, 0, total), lengths: make([]uint32, len(parts)),
-		reply: make(chan error, 1), charged: true, n: total + sendOverhead, chIdx: chIdx,
+// pinnedBytes counts the bytes of payload copies that are still referenced, once per copy however
+// many recipients share it. Per-peer send budgets count the same bytes once per recipient.
+var pinnedBytes atomic.Int64
+
+// payload is one immutable copy of a message. Nothing writes buf or lengths after newPayload, so
+// the requests for several recipients (each with its own Conn and owner goroutine) share it.
+// refs counts the holders: one per send request until that request's budget returns, plus the
+// caller's own while it is still handing the message out. The last unref frees the copy, once.
+type payload struct {
+	buf     []byte
+	lengths []uint32
+	refs    atomic.Int32
+	pin     *pinBudget
+	charged int64  // bytes taken from pin for this copy
+	onFree  func() // test hook
+}
+
+// pinBudget caps the physical bytes of payload copies that a group of recipients (a Node) keeps
+// alive, however many recipients share each copy. It limits admission: take fails rather than waits.
+type pinBudget struct {
+	bytes, refs gauge // payload bytes (with fixed overhead), and outstanding references to copies
+}
+
+// gauge is a counter with a hard limit. take never exceeds the limit, even under concurrent calls.
+type gauge struct {
+	used  atomic.Int64
+	limit int64
+}
+
+func (g *gauge) take(n int64) bool {
+	for {
+		u := g.used.Load()
+		if u+n > g.limit { // u <= limit and n is at most 16 MiB + 1 KiB, so this cannot overflow
+			return false
+		}
+		if g.used.CompareAndSwap(u, u+n) {
+			return true
+		}
 	}
-	for i, p := range parts {
-		r.buf = append(r.buf, p...)
-		r.lengths[i] = uint32(len(p))
+}
+
+// payloadOverhead is charged to the pin budget for each copy, on top of its bytes, for the payload
+// object and its part lengths (72 bytes plus at most 64 words); see TestPinOverheadsCoverMetadata.
+const payloadOverhead = 1 << 10
+
+// payloadSrc builds a message's payload the first time a recipient needs it, so a refusal before
+// that copies nothing. It holds a reference until release. One goroutine uses a payloadSrc: the
+// caller's; recipients' owner goroutines only ever see the *payload, through its atomic count.
+type payloadSrc struct {
+	parts  [][]byte
+	total  uint64
+	pl     *payload
+	pin    *pinBudget // optional cap on physical bytes
+	onFree func()
+}
+
+// get returns the shared copy, building it first if needed. It returns nil, without copying, when
+// the pin budget has no room for it.
+func (s *payloadSrc) get() *payload {
+	if s.pl == nil {
+		var charged int64
+		if s.pin != nil {
+			charged = int64(s.total) + payloadOverhead
+			if !s.pin.bytes.take(charged) {
+				return nil
+			}
+			if !s.pin.refs.take(1) { // the caller's own reference
+				s.pin.bytes.used.Add(-charged)
+				return nil
+			}
+		}
+		p := &payload{buf: make([]byte, 0, s.total), lengths: make([]uint32, len(s.parts)), pin: s.pin,
+			charged: charged, onFree: s.onFree}
+		for i, part := range s.parts {
+			p.buf = append(p.buf, part...)
+			p.lengths[i] = uint32(len(part))
+		}
+		pinnedBytes.Add(int64(len(p.buf)))
+		p.refs.Store(1)
+		s.pl = p
 	}
-	return r
+	return s.pl
+}
+
+func (s *payloadSrc) release() {
+	if s.pl != nil {
+		s.pl.unref()
+	}
+}
+
+// ref takes one more reference, or reports false when the pin budget has no room for it.
+func (p *payload) ref() bool {
+	if p.pin != nil && !p.pin.refs.take(1) {
+		return false
+	}
+	p.refs.Add(1)
+	return true
+}
+
+// unrefGap is a test hook, run after the live count drops and before the budget slot is returned.
+var unrefGap func(p *payload)
+
+// unref drops a reference. The budget slot returns only after the live count has dropped, so the
+// budget never shows room while the reference it paid for still exists.
+func (p *payload) unref() {
+	if p.refs.Add(-1) == 0 {
+		pinnedBytes.Add(-int64(len(p.buf)))
+		if p.pin != nil {
+			p.pin.bytes.used.Add(-p.charged)
+		}
+		p.buf, p.lengths = nil, nil
+		if p.onFree != nil {
+			p.onFree()
+		}
+	}
+	if p.pin != nil {
+		if unrefGap != nil {
+			unrefGap(p)
+		}
+		p.pin.refs.used.Add(-1)
+	}
+}
+
+// newSendReq takes a reference on pl, or returns nil if the pin budget has none to give. The caller
+// has already taken len(pl.buf) plus sendOverhead bytes from the budget; the reference returns with
+// them (see uncharge).
+func newSendReq(ctx context.Context, pl *payload, chIdx int) *sendReq {
+	if !pl.ref() {
+		return nil
+	}
+	return &sendReq{
+		ctx: ctx, pl: pl, reply: make(chan error, 1), charged: true,
+		n: uint64(len(pl.buf)) + sendOverhead, chIdx: chIdx,
+	}
 }
 
 type event struct {
@@ -630,7 +753,7 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	}
 	if !r.assigned {
 		var ok bool
-		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.buf, r); !ok {
+		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.pl.buf, r); !ok {
 			if r.admitted != nil {
 				return c.refuseTry(ch, r, errWouldBlock)
 			}
@@ -641,13 +764,13 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	}
 	c.nextOp++
 	r.op = c.nextOp
-	meta := make([]byte, abi.EventSubmitSendPartLength0+len(r.lengths)*4)
+	meta := make([]byte, abi.EventSubmitSendPartLength0+len(r.pl.lengths)*4)
 	le := binary.LittleEndian
 	le.PutUint32(meta[abi.EventSubmitSendBufferSlot:], r.slot)
 	le.PutUint32(meta[abi.EventSubmitSendBufferGeneration:], r.gen)
-	le.PutUint32(meta[abi.EventSubmitSendPayloadBytes:], uint32(len(r.buf)))
-	le.PutUint32(meta[abi.EventSubmitSendPartCount:], uint32(len(r.lengths)))
-	for i, n := range r.lengths {
+	le.PutUint32(meta[abi.EventSubmitSendPayloadBytes:], uint32(len(r.pl.buf)))
+	le.PutUint32(meta[abi.EventSubmitSendPartCount:], uint32(len(r.pl.lengths)))
+	for i, n := range r.pl.lengths {
 		le.PutUint32(meta[abi.EventSubmitSendPartLength0+i*4:], n)
 	}
 	c.step(event{kind: abi.EventSubmitSend, op: r.op, channel: ch.id, meta: meta})
@@ -689,6 +812,7 @@ func (c *Conn) uncharge(r *sendReq) {
 	if r.charged {
 		r.charged = false
 		c.sendBudget.release(r.chIdx, r.n)
+		r.pl.unref()
 	}
 }
 

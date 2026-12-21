@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -505,4 +506,230 @@ func TestNodeReleaseRacingLoss(t *testing.T) {
 	// The slot came back exactly once each time: one peer fits, and a second is refused.
 	attachEventually(t, n, ln)
 	wantRefused(t, n)
+}
+
+func TestNodeTrySendMixedStatusesInOrder(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p0, w0 := attachWorker(t, n, ln)
+	p1, w1 := attachWorker(t, n, ln)
+	p2, w2 := attachWorker(t, n, ln)
+	preview := n.Channel("preview")
+	ctx := testCtx(t)
+
+	first, err := preview.TrySend(ctx, []*plecto.Peer{p0, p1, p2}, []byte("one"))
+	noErr(t, err)
+	for i, st := range first {
+		if st != plecto.SendAccepted {
+			t.Fatalf("first send, peer %d: %v", i, st)
+		}
+	}
+	receive2(t, w0.Channel("preview")).Release()
+	held := receive2(t, w1.Channel("preview")) // worker 1 keeps its preview unreleased
+	receive2(t, w2.Channel("preview")).Release()
+	noErr(t, w2.Close()) // peer 2 is lost
+	<-p2.Done()
+
+	// Retry only while worker 0's credit is still on its way back.
+	var got []plecto.SendStatus
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, err = preview.TrySend(ctx, []*plecto.Peer{p0, p1, p2, p0}, []byte("two"))
+		noErr(t, err)
+		if got[0] == plecto.SendAccepted || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	want := []plecto.SendStatus{plecto.SendAccepted, plecto.SendWouldBlock, plecto.SendUnavailable}
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("statuses %v, want %v (the duplicate of peer 0 is dropped)", got, want)
+	}
+	d := receive2(t, w0.Channel("preview"))
+	if !bytes.Equal(d.Parts()[0], []byte("two")) {
+		t.Fatalf("worker 0 got %q", d.Parts()[0])
+	}
+	d.Release()
+
+	// Control still reaches the peer whose preview is held.
+	cs, err := n.Channel("control").TrySend(ctx, []*plecto.Peer{p1}, []byte("ctl"))
+	noErr(t, err)
+	if len(cs) != 1 || cs[0] != plecto.SendAccepted {
+		t.Fatalf("control status %v", cs)
+	}
+	c := receive2(t, w1.Channel("control"))
+	if !bytes.Equal(c.Parts()[0], []byte("ctl")) {
+		t.Fatalf("control got %q", c.Parts()[0])
+	}
+	c.Release()
+	held.Release()
+}
+
+func TestNodeTrySendPrevalidatesBeforeAdmitting(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p0, w0 := attachWorker(t, n, ln)
+	other, otherLn := newNodeAndListener(t)
+	foreign, _ := attachWorker(t, other, otherLn)
+	ch := n.Channel("control")
+	ctx := testCtx(t)
+
+	_, err := ch.TrySend(ctx, []*plecto.Peer{p0, foreign}, []byte("x"))
+	errIs(t, err, plecto.ErrForeignPeer)
+	_, err = ch.TrySend(ctx, []*plecto.Peer{p0, nil}, []byte("x"))
+	errIs(t, err, plecto.ErrForeignPeer)
+	rctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if _, err := w0.Channel("control").Receive(rctx); err == nil {
+		t.Fatal("a rejected set delivered to a valid peer listed first")
+	}
+
+	got, err := ch.TrySend(ctx, nil, []byte("x"))
+	noErr(t, err)
+	if len(got) != 0 {
+		t.Fatalf("empty set returned %v", got)
+	}
+	if _, err := ch.TrySend(ctx, []*plecto.Peer{p0}); err == nil {
+		t.Fatal("a message with no parts was accepted")
+	}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := ch.TrySend(canceled, []*plecto.Peer{p0}, []byte("x")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+	big := bytes.Repeat([]byte("x"), 1<<20+1)
+	got, err = ch.TrySend(ctx, []*plecto.Peer{p0, p0}, big)
+	noErr(t, err)
+	if len(got) != 1 || got[0] != plecto.SendTooLarge {
+		t.Fatalf("oversized message: %v", got)
+	}
+
+	small := plecto.Config{Channel: "control", MaxPeers: 2}
+	sn, err := plecto.NewNode(small)
+	noErr(t, err)
+	defer sn.Close()
+	_, err = sn.Channel("control").TrySend(ctx, []*plecto.Peer{p0, p0, p0}, []byte("x"))
+	errIs(t, err, plecto.ErrTooManyPeers)
+}
+
+// Eight peers whose writes are blocked pin one 1 MiB message once, not eight times.
+func TestNodeTrySendSharesOnePayloadCopy(t *testing.T) {
+	const peers = 8
+	cfg := nodeConfig()
+	cfg.MaxPeers = peers
+	n, err := plecto.NewNode(cfg)
+	noErr(t, err)
+	defer n.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	noErr(t, err)
+	defer ln.Close()
+	type attached struct {
+		p  *plecto.Peer
+		sc *stallConn
+	}
+	var to []*plecto.Peer
+	var stalls []*stallConn
+	for range peers {
+		ctx, cancel := context.WithTimeout(testCtx(t), 10*time.Second)
+		res := make(chan attached, 1)
+		go func() {
+			nc, err := ln.Accept()
+			if err != nil {
+				res <- attached{}
+				return
+			}
+			sc := &stallConn{Conn: nc, stalled: make(chan struct{}), closed: make(chan struct{})}
+			p, _ := n.Attach(ctx, sc)
+			res <- attached{p, sc}
+		}()
+		nc, err := net.Dial("tcp", ln.Addr().String())
+		noErr(t, err)
+		w, err := plecto.NewConn(ctx, nc, nodeConfig())
+		noErr(t, err)
+		defer w.Close()
+		a := <-res
+		cancel()
+		if a.p == nil {
+			t.Fatal("attach failed")
+		}
+		to, stalls = append(to, a.p), append(stalls, a.sc)
+	}
+	for _, sc := range stalls {
+		close(sc.stalled) // from now on a write blocks its owner goroutine
+	}
+
+	payload := bytes.Repeat([]byte("p"), 1<<20)
+	before := heapInUse()
+	got, err := n.Channel("preview").TrySend(testCtx(t), to, payload)
+	noErr(t, err)
+	for i, st := range got {
+		if st != plecto.SendAccepted {
+			t.Fatalf("peer %d: %v", i, st)
+		}
+	}
+	runtime.GC()
+	grown := int64(heapInUse()) - int64(before)
+	if grown > 3<<20 { // one copy plus slack; eight copies would be 8 MiB
+		t.Fatalf("heap grew by %d bytes for a 1 MiB message sent to %d blocked peers", grown, peers)
+	}
+}
+
+// A caller may copy a Peer value; the copy is the same peer, so the set has one entry and one delivery.
+func TestNodeTrySendDeduplicatesCopiedPeerValues(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p0, w0 := attachWorker(t, n, ln)
+	p1, _ := attachWorker(t, n, ln)
+	cp := *p0
+	got, err := n.Channel("control").TrySend(testCtx(t), []*plecto.Peer{p0, p1, &cp}, []byte("once"))
+	noErr(t, err)
+	if len(got) != 2 || got[0] != plecto.SendAccepted || got[1] != plecto.SendAccepted {
+		t.Fatalf("statuses %v, want two accepted", got)
+	}
+	d := receive2(t, w0.Channel("control"))
+	d.Release()
+	rctx, cancel := context.WithTimeout(testCtx(t), 200*time.Millisecond)
+	defer cancel()
+	if _, err := w0.Channel("control").Receive(rctx); err == nil {
+		t.Fatal("the copied handle delivered a second message")
+	}
+}
+
+// stepCtx reports a canceled context from its n-th Err call on.
+type stepCtx struct {
+	context.Context
+	calls atomic.Int32
+	nils  int32
+}
+
+func (c *stepCtx) Err() error {
+	if c.calls.Add(1) > c.nils {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestNodeTrySendCancelAfterFirstAcceptKeepsFullVector(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p0, w0 := attachWorker(t, n, ln)
+	p1, w1 := attachWorker(t, n, ln)
+	p2, w2 := attachWorker(t, n, ln)
+	// Err calls that must stay nil: the pre-loop check, peer 0's own check, and the owner's check of peer 0's request.
+	ctx := &stepCtx{Context: testCtx(t), nils: 3}
+	got, err := n.Channel("control").TrySend(ctx, []*plecto.Peer{p0, p1, p2}, []byte("first only"))
+	errIs(t, err, context.Canceled)
+	want := []plecto.SendStatus{plecto.SendAccepted, plecto.SendCanceled, plecto.SendCanceled}
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("statuses %v, want %v", got, want)
+	}
+	d := receive2(t, w0.Channel("control"))
+	if !bytes.Equal(d.Parts()[0], []byte("first only")) {
+		t.Fatalf("got %q", d.Parts()[0])
+	}
+	d.Release()
+	for _, w := range []*plecto.Conn{w1, w2} {
+		rctx, cancel := context.WithTimeout(testCtx(t), 200*time.Millisecond)
+		if _, err := w.Channel("control").Receive(rctx); err == nil {
+			t.Fatal("a peer that was not attempted received the message")
+		}
+		cancel()
+	}
+	_ = p1
 }

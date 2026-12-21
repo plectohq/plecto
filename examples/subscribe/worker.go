@@ -24,6 +24,10 @@ type client struct{ conn *plecto.Conn }
 // attach starts a worker and brings it into the node: the caller accepts the connection, decides with
 // authorize whether it may attach, and only then hands it to Node.Attach.
 func attach(ctx context.Context, ln net.Listener, node *plecto.Node) (*plecto.Peer, *client, error) {
+	tcp, ok := ln.(*net.TCPListener)
+	if !ok {
+		return nil, nil, errors.New("listener is not TCP")
+	}
 	type dialed struct {
 		c   *client
 		err error
@@ -33,10 +37,6 @@ func attach(ctx context.Context, ln net.Listener, node *plecto.Node) (*plecto.Pe
 		c, err := dial(ctx, ln.Addr().String())
 		joined <- dialed{c, err}
 	}()
-	tcp, ok := ln.(*net.TCPListener)
-	if !ok {
-		return nil, nil, errors.New("listener is not TCP")
-	}
 	stop := context.AfterFunc(ctx, func() { _ = tcp.SetDeadline(time.Now()) }) // ends Accept when ctx ends
 	nc, err := ln.Accept()
 	stop()

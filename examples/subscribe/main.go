@@ -115,6 +115,11 @@ func (h *Hub) Publish(ctx context.Context, topic string, body []byte) ([]*plecto
 		return nil, fmt.Errorf("hub stopped: %w", h.err)
 	default:
 	}
+	return send(ctx, h.node.Channel("events"), h.subscribers(topic), []byte(topic), body)
+}
+
+// subscribers snapshots the live subscribers of topic. A lost peer is skipped here and removed by forget.
+func (h *Hub) subscribers(topic string) []*plecto.Peer {
 	live := map[uint64]*plecto.Peer{}
 	for _, p := range h.node.Peers() {
 		live[p.Generation()] = p
@@ -122,12 +127,12 @@ func (h *Hub) Publish(ctx context.Context, topic string, body []byte) ([]*plecto
 	var to []*plecto.Peer
 	h.mu.Lock()
 	for gen := range h.subs[topic] {
-		if p, ok := live[gen]; ok { // a lost peer is skipped here and removed by forget
+		if p, ok := live[gen]; ok {
 			to = append(to, p)
 		}
 	}
 	h.mu.Unlock()
-	return send(ctx, h.node.Channel("events"), to, []byte(topic), body)
+	return to
 }
 
 // send sends one message to peers on a channel. Peers refused with SendWouldBlock are retried, and only they,
@@ -162,6 +167,27 @@ func send(ctx context.Context, ch *plecto.NodeChannel, peers []*plecto.Peer, par
 		}
 	}
 	return nil, nil
+}
+
+// drain returns the events that reach w until none arrives for 200 ms. Only that idle deadline ends it quietly:
+// an ended ctx, or any other receive error, is returned.
+func drain(ctx context.Context, w *client) ([]string, error) {
+	var events []string
+	for {
+		idle, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+		topic, body, d, err := w.next(idle)
+		stop()
+		if err := ctx.Err(); err != nil {
+			return nil, err // the parent's deadline looks like an idle timeout from here
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return events, nil
+		} else if err != nil {
+			return nil, err
+		}
+		events = append(events, topic+": "+body)
+		d.Release()
+	}
 }
 
 func main() {
@@ -212,17 +238,12 @@ func run(ctx context.Context) (map[string][]string, error) {
 			return nil, fmt.Errorf("publish %s: %d peers unreached, %v", topic, len(left), err)
 		}
 		for name, w := range workers {
-			for {
-				idle, stop := context.WithTimeout(ctx, 200*time.Millisecond)
-				t, body, d, err := w.next(idle)
-				stop()
-				if errors.Is(err, context.DeadlineExceeded) {
-					break // nothing more arrived
-				} else if err != nil {
-					return nil, fmt.Errorf("worker %s: %w", name, err)
-				}
-				got[name] = append(got[name], t+": "+body)
-				d.Release()
+			events, err := drain(ctx, w)
+			if err != nil {
+				return nil, fmt.Errorf("worker %s: %w", name, err)
+			}
+			if len(events) > 0 {
+				got[name] = append(got[name], events...)
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -197,6 +198,22 @@ func TestPublishFailsAfterTheHubStops(t *testing.T) {
 	}
 }
 
+// A listener that cannot be the TCP kind attach needs is refused before any worker is started.
+func TestAttachRefusesNonTCPListenerWithoutStartingWork(t *testing.T) {
+	before := runtime.NumGoroutine()
+	node, err := plecto.NewNode(config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.Close()
+	if _, _, err := attach(context.Background(), struct{ net.Listener }{}, node); err == nil {
+		t.Fatal("attach accepted a listener that is not a TCP listener")
+	}
+	if n := runtime.NumGoroutine(); n > before {
+		t.Fatalf("%d goroutines started, want none", n-before)
+	}
+}
+
 // Setting up a worker ends when the context does, even if nobody connects.
 func TestAttachIsBoundedByContext(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -220,6 +237,42 @@ func TestAttachIsBoundedByContext(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("attach did not return after its context ended")
+	}
+}
+
+// A parent deadline is an error, not the quiet end of an idle drain.
+func TestDrainReportsAnEndedContext(t *testing.T) {
+	f := newFixture(t, 1)
+	ended, cancel := context.WithDeadline(f.ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	if events, err := drain(ended, f.clients[0]); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("drain returned %q and error %v, want the context's deadline", events, err)
+	}
+	if events, err := drain(f.ctx, f.clients[0]); err != nil || len(events) != 0 {
+		t.Fatalf("an idle drain returned %q and error %v, want nothing and no error", events, err)
+	}
+}
+
+// An event whose subscribers were fixed before an unsubscribe was acknowledged still arrives afterwards, as the
+// envelope page says; events published after the acknowledgment do not.
+func TestInFlightEventSurvivesUnsubscribe(t *testing.T) {
+	f := newFixture(t, 1)
+	f.subscribe(t, 0, "news")
+	inFlight := f.hub.subscribers("news") // what a Publish that began just before the unsubscribe would hold
+	if err := f.clients[0].request(f.ctx, "unsub", "news"); err != nil {
+		t.Fatal(err)
+	}
+	if left, err := send(f.ctx, f.hub.node.Channel("events"), inFlight, []byte("news"), []byte("late")); err != nil || len(left) > 0 {
+		t.Fatalf("in-flight send: %d unreached, %v", len(left), err)
+	}
+	if got := f.take(t, 0, 5*time.Second); got != "news: late" {
+		t.Fatalf("the in-flight event arrived as %q", got)
+	}
+	if left, err := f.hub.Publish(f.ctx, "news", []byte("after")); err != nil || len(left) > 0 {
+		t.Fatalf("publish after the acknowledgment: %d unreached, %v", len(left), err)
+	}
+	if got := f.take(t, 0, 300*time.Millisecond); got != "" {
+		t.Fatalf("an event published after the acknowledgment arrived: %q", got)
 	}
 }
 

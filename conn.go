@@ -69,6 +69,9 @@ type Config struct {
 	// at most 32. A channel that may be held for a long time should use a window of one message,
 	// because a second queued message would block frames behind it in the byte stream.
 	Channels []ChannelConfig
+	// MaxPeers is the most peers a Node holds at once, counting attaches in progress. Only NewNode
+	// uses it. Default 32, at most 1024.
+	MaxPeers int
 	// NegotiationTimeout bounds the handshake. Default 10 seconds, at most one hour.
 	NegotiationTimeout time.Duration
 	// AssemblyTimeout bounds receipt of one message, first frame to last. Default 10 seconds, at most one hour.
@@ -427,8 +430,12 @@ type Delivery struct {
 	c     *Conn
 	op    uint32
 	parts [][]byte
+	peer  *Peer // set for deliveries that came through a Node
 	once  sync.Once
 }
+
+// Peer returns the peer that sent the message, or nil for a delivery received directly from a Conn.
+func (d *Delivery) Peer() *Peer { return d.peer }
 
 // Parts returns the message parts in order, with their original boundaries. The slices are
 // valid until Release and must not be modified.
@@ -438,6 +445,9 @@ func (d *Delivery) Parts() [][]byte { return d.parts }
 // to call more than once. The caller must not use Parts afterwards.
 func (d *Delivery) Release() {
 	d.once.Do(func() {
+		if d.peer != nil {
+			defer d.peer.n.unhold(d.peer, -1)
+		}
 		d.c.relMu.Lock()
 		d.c.relOps = append(d.c.relOps, d.op)
 		d.c.relMu.Unlock()

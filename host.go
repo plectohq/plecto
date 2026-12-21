@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -102,28 +103,69 @@ type payload struct {
 	onFree  func() // test hook
 }
 
-// pinBudget caps the physical bytes of payload copies that a group of recipients (a Node) keeps
-// alive, however many recipients share each copy. It limits admission: take fails rather than waits.
+// pinBudget caps the physical bytes of payload copies, and the references to them, that a group of
+// recipients (a Node) keeps alive, however many recipients share each copy. Both counts sit under one
+// mutex, so take is all-or-nothing and never leaves a partial hold behind. It limits admission: take
+// fails rather than waits.
+//
+// A refused caller registers what a retry would need with want, and give announces through rdy once
+// that much room is free. The announcement tests the room, not just a release, so the room a retry's
+// own copy frees cannot wake it again (a spin). want rechecks under the lock, so room freed between
+// the refusal and the registration is not missed.
 type pinBudget struct {
-	bytes, refs gauge // payload bytes (with fixed overhead), and outstanding references to copies
+	mu                sync.Mutex
+	bytes, refs       int64 // in use: payload bytes (with fixed overhead), and references to copies
+	maxBytes, maxRefs int64
+	starved           bool // a refusal is registered; wantBytes and wantRefs are the smallest retry
+	wantBytes         int64
+	wantRefs          int64
+	rdy               notifier // fires when the registered room frees
 }
 
-// gauge is a counter with a hard limit. take never exceeds the limit, even under concurrent calls.
-type gauge struct {
-	used  atomic.Int64
-	limit int64
+func (b *pinBudget) fits(bytes, refs int64) bool {
+	return b.bytes+bytes <= b.maxBytes && b.refs+refs <= b.maxRefs
 }
 
-func (g *gauge) take(n int64) bool {
-	for {
-		u := g.used.Load()
-		if u+n > g.limit { // u <= limit and n is at most 16 MiB + 1 KiB, so this cannot overflow
-			return false
-		}
-		if g.used.CompareAndSwap(u, u+n) {
-			return true
-		}
+func (b *pinBudget) take(bytes, refs int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.fits(bytes, refs) {
+		return false
 	}
+	b.bytes, b.refs = b.bytes+bytes, b.refs+refs
+	return true
+}
+
+// give returns room, and announces it if it now holds a registered retry.
+func (b *pinBudget) give(bytes, refs int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.bytes, b.refs = b.bytes-bytes, b.refs-refs
+	if b.starved && b.fits(b.wantBytes, b.wantRefs) {
+		b.starved = false
+		b.rdy.fire()
+	}
+}
+
+// want registers a refused request: a retry needs a copy of the given size plus the caller's reference
+// and one for the recipient. If that fits already, it announces at once.
+func (b *pinBudget) want(bytes int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.fits(bytes, 2) {
+		b.rdy.fire()
+		return
+	}
+	if !b.starved || bytes < b.wantBytes {
+		b.wantBytes = bytes
+	}
+	b.wantRefs, b.starved = 2, true
+}
+
+func (b *pinBudget) used() (bytes, refs int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.bytes, b.refs
 }
 
 // payloadOverhead is charged to the pin budget for each copy, on top of its bytes, for the payload
@@ -137,7 +179,7 @@ type payloadSrc struct {
 	parts  [][]byte
 	total  uint64
 	pl     *payload
-	pin    *pinBudget // optional cap on physical bytes
+	pin    *pinBudget // optional cap on physical bytes and references
 	onFree func()
 }
 
@@ -148,11 +190,8 @@ func (s *payloadSrc) get() *payload {
 		var charged int64
 		if s.pin != nil {
 			charged = int64(s.total) + payloadOverhead
-			if !s.pin.bytes.take(charged) {
-				return nil
-			}
-			if !s.pin.refs.take(1) { // the caller's own reference
-				s.pin.bytes.used.Add(-charged)
+			if !s.pin.take(charged, 1) { // the 1 is the caller's own reference
+				s.pin.want(charged)
 				return nil
 			}
 		}
@@ -177,7 +216,7 @@ func (s *payloadSrc) release() {
 
 // ref takes one more reference, or reports false when the pin budget has no room for it.
 func (p *payload) ref() bool {
-	if p.pin != nil && !p.pin.refs.take(1) {
+	if p.pin != nil && !p.pin.take(0, 1) {
 		return false
 	}
 	p.refs.Add(1)
@@ -190,11 +229,10 @@ var unrefGap func(p *payload)
 // unref drops a reference. The budget slot returns only after the live count has dropped, so the
 // budget never shows room while the reference it paid for still exists.
 func (p *payload) unref() {
+	var bytes int64
 	if p.refs.Add(-1) == 0 {
 		pinnedBytes.Add(-int64(len(p.buf)))
-		if p.pin != nil {
-			p.pin.bytes.used.Add(-p.charged)
-		}
+		bytes = p.charged
 		p.buf, p.lengths = nil, nil
 		if p.onFree != nil {
 			p.onFree()
@@ -204,7 +242,7 @@ func (p *payload) unref() {
 		if unrefGap != nil {
 			unrefGap(p)
 		}
-		p.pin.refs.used.Add(-1)
+		p.pin.give(bytes, 1)
 	}
 }
 
@@ -213,6 +251,7 @@ func (p *payload) unref() {
 // them (see uncharge).
 func newSendReq(ctx context.Context, pl *payload, chIdx int) *sendReq {
 	if !pl.ref() {
+		pl.pin.want(pl.charged)
 		return nil
 	}
 	return &sendReq{
@@ -271,7 +310,9 @@ type owner struct {
 	settled   bool
 	dead      bool
 	stop      bool
-	rr        int // channel the next admission pass starts with
+	rr        int                    // channel the next admission pass starts with
+	onCmd     atomic.Pointer[func()] // test hook, run at the start of each command
+	moved     bool                   // something that can change admission happened since the last readiness notice
 	closeCode uint32
 	cause     error
 }
@@ -333,6 +374,7 @@ func (c *Conn) run() {
 		case r := <-c.readDone:
 			c.onRead(r)
 		case <-c.wake:
+			c.moved = true
 		}
 		c.takeReleases()
 		c.pump()
@@ -357,6 +399,9 @@ func (c *Conn) readLoop() {
 }
 
 func (c *Conn) onCommand(cmd command) {
+	if f := c.onCmd.Load(); f != nil {
+		(*f)() // test hook
+	}
 	switch cmd.kind {
 	case cmdSend:
 		if c.settled { // the connection ended while the send was in transit
@@ -464,6 +509,7 @@ func (c *Conn) dropCanceled() {
 		kept := ch.parked[:0]
 		for _, r := range ch.parked {
 			if err := r.ctx.Err(); err != nil {
+				c.moved = true // its place in the queue and its budget are free again
 				c.finishReq(r, err)
 				continue
 			}
@@ -491,6 +537,7 @@ func (c *Conn) pump() {
 		case len(c.events) > 0:
 			ev := c.events[0]
 			c.events = c.events[1:]
+			c.moved = true
 			c.step(ev)
 		case len(c.writes) > 0:
 			a := c.writes[0]
@@ -498,6 +545,10 @@ func (c *Conn) pump() {
 			c.doWrite(a)
 		case c.admit():
 		default:
+			if c.moved {
+				c.moved = false
+				c.rdy.fire()
+			}
 			c.kickRead()
 			if c.closing && !c.readBusy && !c.closeSent {
 				continue // kickRead hit a fatal error

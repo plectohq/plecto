@@ -105,6 +105,7 @@ type Conn struct {
 	wake       chan struct{} // tells the owner that releases are waiting
 	relMu      sync.Mutex
 	relOps     []uint32 // delivery operations waiting for the owner to release them
+	rdy        notifier // fires when the owner next sees a change that can affect admission
 	err        error    // why the transport closed
 
 	owner // state touched only by the owner goroutine
@@ -342,6 +343,7 @@ func (ch *Channel) trySend(ctx context.Context, src *payloadSrc) (SendStatus, er
 	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
 	default: // the owner is busy or blocked in a write, or it has just exited: refuse, give the copy back
 		c.uncharge(req)
+		c.signal()              // when the owner is next free it tells waiters on readiness, so a retry is not missed
 		return c.refusal(), nil // the connection may have ended since the check above
 	}
 	// The owner decides before it does any I/O, so this wait is short and always ends.
@@ -429,6 +431,35 @@ func (c *Conn) post(cmd command) bool {
 		return true
 	case <-c.done:
 		return false
+	}
+}
+
+// readiness returns a channel that closes the next time the owner sees something that can change
+// what it admits: an event, a canceled send it drops, or a wake-up after a refused TrySend. Take it
+// before the TrySend whose refusal you may wait out, so a change in between is not missed.
+func (c *Conn) readiness() <-chan struct{} { return c.rdy.ready() }
+
+// notifier is one lazily created channel that fire closes and clears, however many callers hold it.
+type notifier struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func (n *notifier) ready() <-chan struct{} {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.ch == nil {
+		n.ch = make(chan struct{})
+	}
+	return n.ch
+}
+
+func (n *notifier) fire() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.ch != nil {
+		close(n.ch)
+		n.ch = nil
 	}
 }
 

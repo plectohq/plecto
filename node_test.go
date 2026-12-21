@@ -733,3 +733,208 @@ func TestNodeTrySendCancelAfterFirstAcceptKeepsFullVector(t *testing.T) {
 	}
 	_ = p1
 }
+
+// holdPreview sends a preview to peer p, which its worker keeps unreleased, so the next preview to p
+// is refused until the worker releases.
+func holdPreview(t *testing.T, n *plecto.Node, p *plecto.Peer, w *plecto.Conn) *plecto.Delivery {
+	t.Helper()
+	got, err := n.Channel("preview").TrySend(testCtx(t), []*plecto.Peer{p}, []byte("held"))
+	noErr(t, err)
+	if got[0] != plecto.SendAccepted {
+		t.Fatalf("first preview: %v", got)
+	}
+	return receive2(t, w.Channel("preview"))
+}
+
+func waitedOut(done <-chan error, d time.Duration) bool {
+	select {
+	case <-done:
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// A stalled peer's WouldBlock is waited out without polling: the waiter stays blocked while the
+// worker holds the preview, control still flows, and the waiter wakes after the release so the retry
+// goes only to the peer that was refused.
+func TestNodeWritableWakesStalledPeerRetry(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	healthy, wh := attachWorker(t, n, ln)
+	stalled, ws := attachWorker(t, n, ln)
+	held := holdPreview(t, n, stalled, ws)
+	preview := n.Channel("preview")
+	ctx := testCtx(t)
+	set := []*plecto.Peer{healthy, stalled}
+
+	wait, err := preview.Writable([]*plecto.Peer{stalled})
+	noErr(t, err)
+	got, err := preview.TrySend(ctx, set, []byte("two"))
+	noErr(t, err)
+	if got[0] != plecto.SendAccepted || got[1] != plecto.SendWouldBlock {
+		t.Fatalf("statuses %v, want accepted and would block", got)
+	}
+	receive2(t, wh.Channel("preview")).Release()
+	done := make(chan error, 1)
+	go func() { done <- wait(ctx) }()
+	if !waitedOut(done, 300*time.Millisecond) {
+		t.Fatal("the waiter returned while the stalled peer still held its preview")
+	}
+
+	// Control keeps flowing to the stalled peer meanwhile.
+	cs, err := n.Channel("control").TrySend(ctx, []*plecto.Peer{stalled}, []byte("ctl"))
+	noErr(t, err)
+	if cs[0] != plecto.SendAccepted {
+		t.Fatalf("control status %v", cs)
+	}
+	receive2(t, ws.Channel("control")).Release()
+
+	held.Release()
+	for retries := 0; ; retries++ {
+		select {
+		case err := <-done:
+			noErr(t, err)
+		case <-ctx.Done():
+			t.Fatal("never woke after the stalled peer released its preview")
+		}
+		if retries > 20 {
+			t.Fatal("the waiter keeps waking without capacity")
+		}
+		wait, err = preview.Writable([]*plecto.Peer{stalled})
+		noErr(t, err)
+		st, err := preview.TrySend(ctx, []*plecto.Peer{stalled}, []byte("two"))
+		noErr(t, err)
+		if st[0] == plecto.SendAccepted {
+			break
+		}
+		done = make(chan error, 1)
+		go func() { done <- wait(ctx) }()
+	}
+	d := receive2(t, ws.Channel("preview"))
+	if !bytes.Equal(d.Parts()[0], []byte("two")) {
+		t.Fatalf("the retried preview was %q", d.Parts()[0])
+	}
+	d.Release()
+}
+
+// A change between taking the waiter and waiting is not lost.
+func TestNodeWritableDoesNotMissAnEarlierChange(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p, w := attachWorker(t, n, ln)
+	held := holdPreview(t, n, p, w)
+	preview := n.Channel("preview")
+	wait, err := preview.Writable([]*plecto.Peer{p})
+	noErr(t, err)
+	held.Release()
+	ctx := testCtx(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for { // the release has taken effect once a preview is accepted
+		st, err := preview.TrySend(ctx, []*plecto.Peer{p}, []byte("x"))
+		noErr(t, err)
+		if st[0] == plecto.SendAccepted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("capacity never returned")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	noErr(t, wait(short))
+}
+
+// After a wait returns, the next wait blocks until a distinct later change, and a change between
+// the two calls is kept.
+func TestNodeWritableRearmsAfterEachWait(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p, w := attachWorker(t, n, ln)
+	ctl := n.Channel("control")
+	ctx := testCtx(t)
+	wait, err := ctl.Writable([]*plecto.Peer{p})
+	noErr(t, err)
+	event := func() { // a control message makes the peer's connection process events
+		st, err := ctl.TrySend(ctx, []*plecto.Peer{p}, []byte("e"))
+		noErr(t, err)
+		if st[0] != plecto.SendAccepted {
+			t.Fatalf("control: %v", st)
+		}
+		receive2(t, w.Channel("control")).Release()
+	}
+	quiet := func() { // wait until nothing more arrives on its own
+		for {
+			c, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			err := wait(c)
+			cancel()
+			if err != nil {
+				return
+			}
+		}
+	}
+	event()
+	noErr(t, wait(ctx)) // the first change wakes it
+	quiet()
+	done := make(chan error, 1)
+	go func() { done <- wait(ctx) }()
+	if !waitedOut(done, 300*time.Millisecond) {
+		t.Fatal("the second wait returned with no new change")
+	}
+	event() // a distinct later change
+	noErr(t, <-done)
+
+	quiet()
+	event()
+	time.Sleep(100 * time.Millisecond) // the change lands between the calls
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	noErr(t, wait(short))
+}
+
+func TestNodeWritableLossCancelAndValidation(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p, w := attachWorker(t, n, ln)
+	other, _ := newNodeAndListener(t)
+	preview := n.Channel("preview")
+	ctx := testCtx(t)
+
+	wait, err := preview.Writable([]*plecto.Peer{p})
+	noErr(t, err)
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- wait(cctx) }()
+	if !waitedOut(done, 200*time.Millisecond) {
+		t.Fatal("the waiter returned with nothing changed")
+	}
+	cancel()
+	errIs(t, <-done, context.Canceled)
+	errIs(t, wait(cctx), context.Canceled)
+
+	go func() { done <- wait(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	noErr(t, w.Close()) // the peer is lost
+	noErr(t, <-done)
+	<-p.Done()
+	st, err := preview.TrySend(ctx, []*plecto.Peer{p}, []byte("x"))
+	noErr(t, err)
+	if st[0] != plecto.SendUnavailable {
+		t.Fatalf("after loss: %v", st)
+	}
+	noErr(t, wait(ctx)) // a lost peer never makes the waiter block
+
+	empty, err := preview.Writable(nil)
+	noErr(t, err)
+	noErr(t, empty(ctx))
+	if _, err := preview.Writable([]*plecto.Peer{nil}); !errors.Is(err, plecto.ErrForeignPeer) {
+		t.Fatalf("nil peer: %v", err)
+	}
+	if _, err := other.Channel("preview").Writable([]*plecto.Peer{p}); !errors.Is(err, plecto.ErrForeignPeer) {
+		t.Fatalf("foreign peer: %v", err)
+	}
+	many := make([]*plecto.Peer, 33) // the default MaxPeers is 32
+	for i := range many {
+		many[i] = p
+	}
+	if _, err := preview.Writable(many); !errors.Is(err, plecto.ErrTooManyPeers) {
+		t.Fatalf("too many peers: %v", err)
+	}
+}

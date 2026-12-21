@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"sync"
 )
 
@@ -118,7 +119,7 @@ func NewNode(cfg Config) (*Node, error) {
 	if n.perPeer > maxNodeInboundBytes {
 		return nil, errors.New("plecto: one peer's receive windows exceed the Node's inbound limit")
 	}
-	n.pin = &pinBudget{bytes: gauge{limit: maxNodePinnedBytes}, refs: gauge{limit: maxNodePinnedRefs}}
+	n.pin = &pinBudget{maxBytes: maxNodePinnedBytes, maxRefs: maxNodePinnedRefs}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	return n, nil
 }
@@ -325,6 +326,58 @@ func (c *NodeChannel) TrySend(ctx context.Context, to []*Peer, parts ...[]byte) 
 		out = append(out, st)
 	}
 	return out, nil
+}
+
+// Writable returns a function that waits until a send to some peer in to may have become possible,
+// without polling. Readiness is advisory: when the function returns nil, call TrySend again, which
+// may still refuse. Retry with only the peers whose status was SendWouldBlock, so peers that
+// accepted the message are not sent it twice. The function wakes for a change on any listed peer's
+// connection (a finished write, a dropped queued send, a refused TrySend once its owner is free),
+// for the Node's shared copy and reference limits freeing room after a refusal, and when a peer
+// is lost, so the retry reports SendUnavailable. It returns ctx.Err() if the context ends first and
+// nil at once for an empty to. Call Writable before the TrySend whose WouldBlock you want to wait
+// out; a change after that call is never missed. After it returns, a later call waits for a change
+// after that return, so call it again after each retry. The wait is one select over at most
+// 2*MaxPeers+2 channels and no goroutines, and a Conn keeps one notification channel however many
+// callers wait. Peers are validated as in TrySend (ErrForeignPeer, ErrTooManyPeers).
+func (c *NodeChannel) Writable(to []*Peer) (func(ctx context.Context) error, error) {
+	if len(to) > c.n.maxPeers {
+		return nil, ErrTooManyPeers
+	}
+	for _, p := range to {
+		if p == nil || p.n != c.n || p.conn == nil {
+			return nil, ErrForeignPeer
+		}
+	}
+	var mu sync.Mutex // guards cases: the Node's pin notice, then each peer's notice and closed channel
+	cases := make([]reflect.SelectCase, 2+2*len(to))
+	arm := func() { // call with mu held; a source that has not changed keeps its channel
+		cases[1] = recvCase(c.n.pin.rdy.ready())
+		for i, p := range to {
+			cases[2+2*i], cases[3+2*i] = recvCase(p.conn.readiness()), recvCase(p.conn.closed)
+		}
+	}
+	arm()
+	return func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil || len(to) == 0 {
+			return err
+		}
+		mu.Lock()
+		cs := append([]reflect.SelectCase{recvCase(ctx.Done())}, cases[1:]...)
+		mu.Unlock()
+		i, _, _ := reflect.Select(cs)
+		if i == 0 {
+			return ctx.Err()
+		}
+		mu.Lock() // re-arm now, so a change between this wake and the next call is kept
+		arm()
+		mu.Unlock()
+		return nil
+	}, nil
+}
+
+func recvCase[T any](ch <-chan T) reflect.SelectCase {
+	return reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)}
 }
 
 // Close closes every peer, ends all Receive calls with ErrClosed and releases queued messages.

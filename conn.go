@@ -317,9 +317,14 @@ func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, er
 	}
 	select {
 	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
-	default: // the owner is busy or blocked in a write: refuse and give the copy back
+	default: // the owner is busy or blocked in a write, or it has just exited: refuse, give the copy back
 		c.sendBudget.release(req.chIdx, req.n)
-		return SendWouldBlock, nil
+		select {
+		case <-c.done: // the owner exited after the check above
+			return SendUnavailable, nil
+		default:
+			return SendWouldBlock, nil
+		}
 	}
 	// The owner decides before it does any I/O, so this wait is short and always ends.
 	select {

@@ -1003,3 +1003,35 @@ func TestTrySendAcceptedSurvivesCancelAndMutation(t *testing.T) {
 	}
 	d.Release()
 }
+
+// Callers racing a Close see only Accepted, WouldBlock or Unavailable; once Close has returned the
+// owner has exited, so every later call must say Unavailable and never WouldBlock.
+func TestTrySendStatusAcrossClose(t *testing.T) {
+	for range 10 {
+		ctrl, _ := tryPair(t)
+		ch := ctrl.Channel("control")
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 300 {
+					st, err := ch.TrySend(testCtx(t), []byte("x"))
+					if err != nil || (st != plecto.SendAccepted && st != plecto.SendWouldBlock && st != plecto.SendUnavailable) {
+						t.Errorf("status %v, error %v", st, err)
+						return
+					}
+					time.Sleep(20 * time.Microsecond)
+				}
+			}()
+		}
+		time.Sleep(2 * time.Millisecond)
+		noErr(t, ctrl.Close())
+		for range 100 {
+			if st, err := ch.TrySend(testCtx(t), []byte("x")); err != nil || st != plecto.SendUnavailable {
+				t.Fatalf("after Close: status %v, error %v", st, err)
+			}
+		}
+		wg.Wait()
+	}
+}

@@ -149,3 +149,21 @@ func TestSendChargesEmptyMessages(t *testing.T) {
 			bud.used[1], bud.nwait[1], 4*sendOverhead, maxSendWaiters)
 	}
 }
+
+// markSettled closes c.closed before the owner exits and closes c.done; a refused TrySend must report
+// Unavailable in that interval too, not only after done.
+func TestRefusalStatusFollowsClosedAndDone(t *testing.T) {
+	c := &Conn{closed: make(chan struct{}), done: make(chan struct{})}
+	if got := c.refusal(); got != SendWouldBlock {
+		t.Fatalf("open connection: %v, want would block", got)
+	}
+	close(c.closed) // settled, owner still running
+	if got := c.refusal(); got != SendUnavailable {
+		t.Fatalf("settled connection: %v, want unavailable", got)
+	}
+	d := &Conn{closed: make(chan struct{}), done: make(chan struct{})}
+	close(d.done)
+	if got := d.refusal(); got != SendUnavailable {
+		t.Fatalf("exited owner: %v, want unavailable", got)
+	}
+}

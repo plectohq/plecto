@@ -309,22 +309,15 @@ func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, er
 	}
 	req := newSendReq(ctx, parts, total, int(ch.id-1))
 	req.admitted = make(chan struct{})
-	select {
-	case <-c.done:
+	if st := c.refusal(); st == SendUnavailable {
 		c.sendBudget.release(req.chIdx, req.n)
-		return SendUnavailable, nil
-	default:
+		return st, nil
 	}
 	select {
 	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
 	default: // the owner is busy or blocked in a write, or it has just exited: refuse, give the copy back
 		c.sendBudget.release(req.chIdx, req.n)
-		select {
-		case <-c.done: // the owner exited after the check above
-			return SendUnavailable, nil
-		default:
-			return SendWouldBlock, nil
-		}
+		return c.refusal(), nil // the connection may have ended since the check above
 	}
 	// The owner decides before it does any I/O, so this wait is short and always ends.
 	select {
@@ -337,6 +330,19 @@ func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, er
 		default:
 		}
 		return tryStatus(err)
+	}
+}
+
+// refusal is the status for a TrySend that could not be handed to the owner. markSettled closes
+// c.closed before the owner exits and closes c.done, so either one means the connection is over.
+func (c *Conn) refusal() SendStatus {
+	select {
+	case <-c.closed:
+		return SendUnavailable
+	case <-c.done:
+		return SendUnavailable
+	default:
+		return SendWouldBlock
 	}
 }
 

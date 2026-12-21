@@ -61,11 +61,17 @@ func worker(ctx context.Context, addr, name string, stall <-chan struct{}, got c
 			if err != nil {
 				return
 			}
-			got <- name
-			if first && stall != nil {
-				<-stall
+			select {
+			case got <- name:
+			case <-ctx.Done():
 			}
-			d.Release()
+			if first && stall != nil {
+				select {
+				case <-stall:
+				case <-ctx.Done():
+				}
+			}
+			d.Release() // always reached, so cancelling never leaves a delivery held
 		}
 	}()
 	var replied [5]chan struct{} // replied[n] closes once the reply to id n is sent
@@ -82,7 +88,11 @@ func worker(ctx context.Context, addr, name string, stall <-chan struct{}, got c
 			id, _ := strconv.Atoi(string(d.Parts()[0]))
 			d.Release()
 			go func() {
-				<-replied[id+1]
+				select {
+				case <-replied[id+1]:
+				case <-ctx.Done():
+					return
+				}
 				_ = w.Channel("control").Send(ctx, []byte(strconv.Itoa(id)))
 				close(replied[id])
 			}()

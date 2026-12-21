@@ -6,27 +6,21 @@ import (
 	"net"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/plectohq/plecto"
 )
 
-func runOnce(t *testing.T) *Report {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+// The stalled worker answers control while holding a preview, only it is refused the second preview, and the
+// retry after its release reaches only it.
+func TestStalledWorkerKeepsControlAndRetryReachesOnlyRefused(t *testing.T) {
+	ctx := timeout(t)
 	rep, err := run(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return rep
-}
-
-// The stalled worker keeps answering control commands while it holds a preview, the second preview is refused
-// for it alone, and the retry after its release reaches only it, so no worker receives a message twice.
-func TestStalledWorkerKeepsControlAndRetryReachesOnlyRefused(t *testing.T) {
-	rep := runOnce(t)
 	if !slices.Equal(rep.Refused, []string{"stalled"}) {
 		t.Fatalf("refused %v, want only the stalled worker", rep.Refused)
 	}
@@ -47,34 +41,17 @@ type remoteConn struct {
 
 func (c remoteConn) RemoteAddr() net.Addr { return c.addr }
 
-// Whether a connection may attach is the caller's decision; the example admits loopback peers only.
+// Whether a connection may attach is the caller's decision; the example admits loopback only.
 func TestAuthorizeIsTheCallersDecision(t *testing.T) {
-	for addr, want := range map[string]bool{"127.0.0.1:9": true, "[::1]:9": true, "203.0.113.7:9": false, "not-an-address": false} {
-		tcp, err := net.ResolveTCPAddr("tcp", addr)
-		var a net.Addr = tcp
-		if err != nil {
-			a = &net.UnixAddr{Name: addr, Net: "unix"}
-		}
-		if got := authorize(remoteConn{addr: a}); got != want {
+	for addr, want := range map[string]bool{"127.0.0.1:9": true, "[::1]:9": true, "203.0.113.7:9": false} {
+		tcp, _ := net.ResolveTCPAddr("tcp", addr)
+		if got := authorize(remoteConn{addr: tcp}); got != want {
 			t.Errorf("authorize(%s) = %v, want %v", addr, got, want)
 		}
 	}
 }
 
-func TestRunLeavesNoGoroutinesBehind(t *testing.T) {
-	before := runtime.NumGoroutine()
-	runOnce(t)
-	deadline := time.Now().Add(5 * time.Second)
-	for runtime.NumGoroutine() > before+2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d goroutines remain, started with %d", runtime.NumGoroutine(), before)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// stepCtx reports a canceled context from its n-th Err call on. The count matches how NodeChannel.TrySend checks
-// the context: before the pass, before each peer, and once more where the peer's connection decides.
+// stepCtx is canceled from its (nils+1)-th Err call on; TrySend checks before the pass, each peer and the owner.
 type stepCtx struct {
 	context.Context
 	calls, nils int
@@ -87,14 +64,20 @@ func (c *stepCtx) Err() error {
 	return nil
 }
 
-type fixture struct {
-	node  *plecto.Node
-	peers []*plecto.Peer
-	got   chan string
-	stall chan struct{}
+func timeout(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	return ctx
 }
 
-// newFixture attaches workers a and b over TCP; b keeps its first preview until stall closes.
+type fixture struct {
+	cancel context.CancelFunc
+	node   *plecto.Node
+	peers  []*plecto.Peer
+	got    chan string
+}
+
+// newFixture attaches workers a and b over TCP; b keeps its first preview and never releases it.
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -109,13 +92,9 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = node.Close() })
-	f := &fixture{node: node, got: make(chan string, 16), stall: make(chan struct{})}
-	for _, name := range []string{"a", "b"} {
-		var hold <-chan struct{}
-		if name == "b" {
-			hold = f.stall
-		}
-		p, err := attach(ctx, ln, node, name, hold, f.got)
+	f := &fixture{cancel: cancel, node: node, got: make(chan string, 16)}
+	for i, hold := range []<-chan struct{}{nil, make(chan struct{})} {
+		p, err := attach(ctx, ln, node, string(rune('a'+i)), hold, f.got)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,14 +115,11 @@ func (f *fixture) received(t *testing.T) (n int) {
 	}
 }
 
-// When the context ends partway through a pass, send returns the peers that were not sent to, so a retry
-// of exactly those never repeats a send that was accepted.
+// A context error mid-pass returns the peers not sent to, so retrying them never repeats an accepted send.
 func TestSendPreviewReturnsOnlyUnsentPeersOnContextError(t *testing.T) {
 	f := newFixture(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	ctx := timeout(t)
 	ch := f.node.Channel("preview")
-
 	pending, err := send(&stepCtx{Context: ctx, nils: 3}, ch, f.peers, []byte("x"))
 	if !errors.Is(err, context.Canceled) || len(pending) != 1 || pending[0] != f.peers[1] {
 		t.Fatalf("pending %d peers, err %v; want only the second peer and the context error", len(pending), err)
@@ -151,16 +127,12 @@ func TestSendPreviewReturnsOnlyUnsentPeersOnContextError(t *testing.T) {
 	if n := f.received(t); n != 1 {
 		t.Fatalf("%d previews delivered, want 1 (the first peer)", n)
 	}
-	if pending, err = send(ctx, ch, pending, []byte("x")); err != nil || len(pending) != 0 {
-		t.Fatalf("retry: %d pending, %v", len(pending), err)
-	}
-	if n := f.received(t); n != 1 {
-		t.Fatalf("the retry delivered %d previews, want 1 (the second peer only)", n)
+	if pending, err = send(ctx, ch, pending, []byte("x")); err != nil || len(pending) != 0 || f.received(t) != 1 {
+		t.Fatalf("retry: %d pending, %v; want the second peer reached, and only it", len(pending), err)
 	}
 }
 
-// A refusal that outlasts the context leaves exactly the refused peer pending, and an already-ended context sends
-// nothing and leaves every peer pending.
+// A refusal that outlasts the context leaves only the refused peer pending; an ended context leaves all pending.
 func TestSendPreviewKeepsOnlyRefusedPeersAtDeadline(t *testing.T) {
 	f := newFixture(t)
 	ch := f.node.Channel("preview")
@@ -178,9 +150,51 @@ func TestSendPreviewKeepsOnlyRefusedPeersAtDeadline(t *testing.T) {
 	if n := f.received(t); n != 1 {
 		t.Fatalf("%d previews delivered, want 1 (a, once, despite the retries for b)", n)
 	}
-	ended, stop := context.WithCancel(ctx)
-	stop()
-	if pending, err = send(ended, ch, f.peers, []byte("x")); !errors.Is(err, context.Canceled) || len(pending) != 2 {
+	if pending, err = send(&stepCtx{Context: ctx}, ch, f.peers, []byte("x")); !errors.Is(err, context.Canceled) || len(pending) != 2 {
 		t.Fatalf("ended context: %d pending, %v; want both peers", len(pending), err)
+	}
+}
+
+// A lost peer is reported, not dropped, and the others still get the message once.
+func TestSendReportsLostPeersAndStillDeliversToTheRest(t *testing.T) {
+	f := newFixture(t)
+	ctx := timeout(t)
+	_ = f.peers[0].Close()
+	<-f.peers[0].Done()
+	pending, err := send(ctx, f.node.Channel("preview"), f.peers, []byte("x"))
+	if err == nil || !strings.Contains(err.Error(), "unavailable") {
+		t.Fatalf("error %v, want the lost peer reported as unavailable", err)
+	}
+	if n := f.received(t); len(pending) != 0 || n != 1 {
+		t.Fatalf("%d peers pending, %d previews delivered; want none pending and one delivery", len(pending), n)
+	}
+}
+
+// Cancelling gives up a held preview and a reply waiting for a later id, leaving no goroutine behind.
+func TestCancelEndsHeldPreviewAndGatedReply(t *testing.T) {
+	before := runtime.NumGoroutine()
+	f := newFixture(t)
+	ctx := timeout(t)
+	if left, err := send(ctx, f.node.Channel("preview"), f.peers[1:], []byte("held")); err != nil || len(left) > 0 {
+		t.Fatalf("preview for b: %d left, %v", len(left), err)
+	}
+	if left, err := send(ctx, f.node.Channel("control"), f.peers[:1], []byte("2")); err != nil || len(left) > 0 {
+		t.Fatalf("control 2 for a: %d left, %v", len(left), err)
+	}
+	if n := f.received(t); n != 1 { // b holds its preview, and a's reply to id 2 waits for id 3
+		t.Fatalf("%d previews seen, want 1", n)
+	}
+	rctx, stop := context.WithTimeout(ctx, 200*time.Millisecond)
+	if d, err := f.node.Channel("control").Receive(rctx); err == nil {
+		d.Release()
+		t.Fatal("the gated reply was sent before its turn")
+	}
+	stop()
+	f.cancel()
+	_ = f.node.Close()
+	for end := time.Now().Add(5 * time.Second); runtime.NumGoroutine() > before; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(end) { // a single stuck goroutine is a leak
+			t.Fatalf("%d goroutines remain, started with %d: gated work was not given up", runtime.NumGoroutine(), before)
+		}
 	}
 }

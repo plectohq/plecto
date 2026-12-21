@@ -29,7 +29,8 @@ type Report struct {
 
 // send sends msg to peers on one channel. Peers refused with SendWouldBlock are retried, and only they, whenever
 // Writable says room may have appeared. It stops when ctx ends. It returns the peers that did not get
-// the message (refused, or not reached before an error), so a caller's retry never repeats an accepted send.
+// the message and may be retried (refused, or not reached before an error), so a retry never repeats an accepted
+// send. A peer that cannot be sent to at all (lost, no channel, too large) is reported in the error, never dropped.
 func send(ctx context.Context, ch *plecto.NodeChannel, peers []*plecto.Peer, msg []byte) ([]*plecto.Peer, error) {
 	for len(peers) > 0 {
 		wait, err := ch.Writable(peers) // taken before TrySend, so a change in between is not missed
@@ -41,13 +42,18 @@ func send(ctx context.Context, ch *plecto.NodeChannel, peers []*plecto.Peer, msg
 			return peers, sendErr // refused before anything was sent
 		}
 		var pending []*plecto.Peer
+		var failed error
 		for i, s := range st {
-			if s == plecto.SendWouldBlock || s == plecto.SendCanceled {
+			switch s {
+			case plecto.SendAccepted:
+			case plecto.SendWouldBlock, plecto.SendCanceled:
 				pending = append(pending, peers[i])
+			default:
+				failed = errors.Join(failed, fmt.Errorf("peer generation %d: %v", peers[i].Generation(), s))
 			}
 		}
-		if peers = pending; sendErr != nil || len(peers) == 0 {
-			return peers, sendErr
+		if peers = pending; failed != nil || sendErr != nil || len(peers) == 0 {
+			return peers, errors.Join(failed, sendErr)
 		}
 		if err := wait(ctx); err != nil { // a wake is advice, not admission: loop and try again
 			return peers, err
@@ -92,8 +98,8 @@ func run(ctx context.Context) (*Report, error) {
 	}
 
 	preview, msg := node.Channel("preview"), make([]byte, 256<<10)
-	if _, err := send(ctx, preview, peers, msg); err != nil { // everyone has room for one
-		return nil, err
+	if left, err := send(ctx, preview, peers, msg); err != nil || len(left) > 0 { // everyone has room for one
+		return nil, fmt.Errorf("first preview: %d peers unreached, %v", len(left), err)
 	}
 	count(3)
 	rctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)

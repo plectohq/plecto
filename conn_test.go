@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -174,5 +175,114 @@ func wantBytes(t *testing.T, want, got []byte) {
 	t.Helper()
 	if !bytes.Equal(want, got) {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// The core holds one delivery per channel until it is released, so the eight in-window
+// messages arrive one after another, in order, with no overflow or credit stall.
+func TestAllInWindowMessagesDeliver(t *testing.T) {
+	const n = 8 // the default window grants eight messages
+	a, b := pair(t, plecto.Config{Channel: "c"}, plecto.Config{Channel: "c"})
+	for i := range n {
+		noErr(t, a.Send(testCtx(t), []byte{byte(i)}))
+	}
+	for i := range n {
+		d := receive(t, b)
+		wantBytes(t, []byte{byte(i)}, d.Parts()[0])
+		d.Release()
+	}
+}
+
+// stallConn blocks Write once stalled, until it is closed.
+type stallConn struct {
+	net.Conn
+	stalled chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (s *stallConn) Write(p []byte) (int, error) {
+	select {
+	case <-s.stalled:
+		<-s.closed
+		return 0, net.ErrClosed
+	default:
+		return s.Conn.Write(p)
+	}
+}
+
+func (s *stallConn) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return s.Conn.Close()
+}
+
+func TestSendCancelWhileOwnerBlockedInWrite(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	noErr(t, err)
+	defer ln.Close()
+	peer := make(chan *plecto.Conn, 1)
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		c, _ := plecto.NewConn(testCtx(t), nc, plecto.Config{Channel: "c"})
+		peer <- c
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	noErr(t, err)
+	sc := &stallConn{Conn: raw, stalled: make(chan struct{}), closed: make(chan struct{})}
+	a, err := plecto.NewConn(testCtx(t), sc, plecto.Config{Channel: "c"})
+	noErr(t, err)
+	defer a.Close()
+	if p := <-peer; p != nil {
+		defer p.Close()
+	}
+
+	// The first send's frame write blocks the owner goroutine.
+	close(sc.stalled)
+	first := make(chan error, 1)
+	go func() { first <- a.Send(testCtx(t), []byte("stuck")) }()
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(testCtx(t), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	errIs(t, a.Send(ctx, []byte("second")), context.DeadlineExceeded)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("canceled send took %v", d)
+	}
+
+	// Close unblocks the write and fails the stuck send.
+	noErr(t, a.Close())
+	errIs(t, <-first, plecto.ErrClosed)
+}
+
+func TestConfigBounds(t *testing.T) {
+	for name, cfg := range map[string]plecto.Config{
+		"assembly over an hour":     {Channel: "c", AssemblyTimeout: 2 * time.Hour},
+		"assembly overflowing":      {Channel: "c", AssemblyTimeout: time.Duration(1<<63 - 1)},
+		"assembly negative":         {Channel: "c", AssemblyTimeout: -time.Second},
+		"negotiation over an hour":  {Channel: "c", NegotiationTimeout: 2 * time.Hour},
+		"max message above window":  {Channel: "c", WindowBytes: 10, MaxMessageBytes: 11},
+		"window messages too large": {Channel: "c", WindowMessages: 5000},
+	} {
+		c1, c2 := net.Pipe()
+		_, err := plecto.NewConn(testCtx(t), c1, cfg)
+		if err == nil {
+			t.Fatalf("%s: want an error", name)
+		}
+		c2.Close()
+	}
+	// The one-hour bound itself is accepted and negotiates.
+	a, b := pair(t, plecto.Config{Channel: "c", AssemblyTimeout: time.Hour, NegotiationTimeout: time.Hour},
+		plecto.Config{Channel: "c"})
+	noErr(t, a.Send(testCtx(t), []byte("ok")))
+	receive(t, b).Release()
+}
+
+func TestNewConnNil(t *testing.T) {
+	if c, err := plecto.NewConn(testCtx(t), nil, plecto.Config{Channel: "c"}); err == nil || c != nil {
+		t.Fatalf("got (%v, %v), want a nil Conn and an error", c, err)
 	}
 }

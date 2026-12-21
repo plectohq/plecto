@@ -44,7 +44,7 @@ type Config struct {
 	MaxMessageBytes uint32
 	// NegotiationTimeout bounds the handshake. Default 10 seconds, at most one hour.
 	NegotiationTimeout time.Duration
-	// AssemblyTimeout bounds receipt of one message, first frame to last. Default 10 seconds.
+	// AssemblyTimeout bounds receipt of one message, first frame to last. Default 10 seconds, at most one hour.
 	AssemblyTimeout time.Duration
 }
 
@@ -66,8 +66,11 @@ type Conn struct {
 }
 
 // NewConn negotiates with the peer over nc and returns once both sides are ready or ctx ends.
-// The Conn takes ownership of nc. If NewConn fails it has closed nc. nc must not be nil.
+// The Conn takes ownership of nc. If NewConn fails it has closed nc, except when nc is nil.
 func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
+	if nc == nil {
+		return nil, errors.New("plecto: nil net.Conn")
+	}
 	cfg, err := cfg.withDefaults()
 	if err != nil {
 		_ = nc.Close()
@@ -76,7 +79,7 @@ func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
 	c := &Conn{
 		cfg: cfg, nc: nc,
 		cmds: make(chan command), done: make(chan struct{}), closed: make(chan struct{}),
-		ready: make(chan struct{}), deliveries: make(chan *Delivery, 4),
+		ready: make(chan struct{}), deliveries: make(chan *Delivery, cfg.WindowMessages),
 	}
 	if err := c.initOwner(); err != nil {
 		_ = nc.Close()
@@ -115,14 +118,19 @@ func (c *Conn) Send(ctx context.Context, parts ...[]byte) error {
 		return c.sendErr()
 	default:
 	}
-	if !c.post(command{kind: cmdSend, send: req}) {
+	// The owner can be blocked in a Write, so neither the post nor the wait may ignore ctx.
+	select {
+	case c.cmds <- command{kind: cmdSend, send: req}:
+	case <-c.done:
 		return c.sendErr()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	select {
 	case err := <-req.reply:
 		return err
 	case <-ctx.Done():
-		c.post(command{kind: cmdCancel, send: req})
+		c.postAsync(command{kind: cmdCancel, send: req})
 		return ctx.Err()
 	}
 }
@@ -173,6 +181,15 @@ func (c *Conn) post(cmd command) bool {
 	}
 }
 
+// postAsync posts without waiting for a busy owner, which may be blocked in a Write.
+func (c *Conn) postAsync(cmd command) {
+	select {
+	case c.cmds <- cmd:
+	default:
+		go c.post(cmd)
+	}
+}
+
 func (c *Conn) sendErr() error {
 	if c.err == nil || errors.Is(c.err, io.EOF) {
 		return ErrClosed
@@ -195,7 +212,7 @@ func (d *Delivery) Parts() [][]byte { return d.parts }
 // Release returns the message's bytes and one message slot to the peer as credit. It is safe
 // to call more than once. The caller must not use Parts afterwards.
 func (d *Delivery) Release() {
-	d.once.Do(func() { d.c.post(command{kind: cmdRelease, op: d.op}) })
+	d.once.Do(func() { d.c.postAsync(command{kind: cmdRelease, op: d.op}) })
 }
 
 func (cfg Config) withDefaults() (Config, error) {
@@ -221,7 +238,8 @@ func (cfg Config) withDefaults() (Config, error) {
 		return cfg, errors.New("plecto: receive window too large")
 	case cfg.MaxMessageBytes > min(cfg.WindowBytes, maxMessageBytes):
 		return cfg, errors.New("plecto: MaxMessageBytes exceeds the window or 16 MiB")
-	case cfg.NegotiationTimeout < 0 || cfg.NegotiationTimeout > time.Hour || cfg.AssemblyTimeout < 0:
+	case cfg.NegotiationTimeout < 0 || cfg.NegotiationTimeout > time.Hour || cfg.AssemblyTimeout < 0 ||
+		cfg.AssemblyTimeout > time.Hour:
 		return cfg, errors.New("plecto: invalid timeout")
 	}
 	return cfg, nil

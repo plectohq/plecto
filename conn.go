@@ -30,8 +30,10 @@ var (
 	ErrMessageTooLarge = errors.New("plecto: message exceeds a peer limit")
 )
 
-// Config declares the one channel a Conn carries and the receive windows this
-// side grants the peer. Zero fields take the documented defaults.
+// Config declares the channels a Conn carries and the receive windows this side grants
+// the peer. Channel and the window fields below describe the primary channel, which
+// Conn.Send and Conn.Receive use. Channels adds more, reached with Conn.Channel. Zero
+// fields take the documented defaults.
 type Config struct {
 	// Channel is the case-sensitive channel name, 1 to 128 bytes of ASCII letters,
 	// digits, period, underscore, slash or hyphen. The peer must use the same name.
@@ -43,28 +45,42 @@ type Config struct {
 	WindowMessages uint32
 	// MaxMessageBytes is the largest message this side accepts. Default WindowBytes, at most 16 MiB.
 	MaxMessageBytes uint32
+	// Channels declares further channels on the same connection. Names must differ from each
+	// other and from Channel. All channels share one budget: their WindowMessages must sum to
+	// at most 32. A channel that may be held for a long time should use a window of one message,
+	// because a second queued message would block frames behind it in the byte stream.
+	Channels []ChannelConfig
 	// NegotiationTimeout bounds the handshake. Default 10 seconds, at most one hour.
 	NegotiationTimeout time.Duration
 	// AssemblyTimeout bounds receipt of one message, first frame to last. Default 10 seconds, at most one hour.
 	AssemblyTimeout time.Duration
 }
 
-// Conn is a Plecto connection on one channel. Its methods are safe for concurrent use.
+// ChannelConfig declares one additional channel. Its fields mean what the same-named
+// Config fields mean for the primary channel.
+type ChannelConfig struct {
+	Name            string
+	WindowBytes     uint32
+	WindowMessages  uint32
+	MaxMessageBytes uint32
+}
+
+// Conn is a Plecto connection that carries one or more channels. Its methods are safe for concurrent use.
 // Close must be called to stop its goroutines, including after the peer closes.
 type Conn struct {
-	cfg        Config
-	nc         net.Conn
-	cmds       chan command
-	done       chan struct{} // owner goroutine exited
-	closed     chan struct{} // transport settled; err is valid after this closes
-	ready      chan struct{} // negotiation finished
-	deliveries chan *Delivery
-	local      atomic.Bool // Close was called
-	closeOnce  sync.Once
-	wake       chan struct{} // tells the owner that releases are waiting
-	relMu      sync.Mutex
-	relOps     []uint32 // delivery operations waiting for the owner to release them
-	err        error    // why the transport closed
+	cfg       Config
+	nc        net.Conn
+	cmds      chan command
+	done      chan struct{} // owner goroutine exited
+	closed    chan struct{} // transport settled; err is valid after this closes
+	ready     chan struct{} // negotiation finished
+	chans     []*Channel    // chans[0] is the primary channel; chans[i].id is i+1
+	local     atomic.Bool   // Close was called
+	closeOnce sync.Once
+	wake      chan struct{} // tells the owner that releases are waiting
+	relMu     sync.Mutex
+	relOps    []uint32 // delivery operations waiting for the owner to release them
+	err       error    // why the transport closed
 
 	owner // state touched only by the owner goroutine
 }
@@ -75,7 +91,7 @@ func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
 	if nc == nil {
 		return nil, errors.New("plecto: nil net.Conn")
 	}
-	cfg, err := cfg.withDefaults()
+	cfg, specs, err := cfg.withDefaults()
 	if err != nil {
 		_ = nc.Close()
 		return nil, err
@@ -83,7 +99,11 @@ func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
 	c := &Conn{
 		cfg: cfg, nc: nc,
 		cmds: make(chan command), done: make(chan struct{}), closed: make(chan struct{}),
-		ready: make(chan struct{}), wake: make(chan struct{}, 1), deliveries: make(chan *Delivery, cfg.WindowMessages),
+		ready: make(chan struct{}), wake: make(chan struct{}, 1),
+	}
+	for i, spec := range specs {
+		c.chans = append(c.chans, &Channel{c: c, cfg: spec, id: uint32(i + 1),
+			deliveries: make(chan *Delivery, spec.WindowMessages)})
 	}
 	if err := c.initOwner(); err != nil {
 		_ = nc.Close()
@@ -103,7 +123,36 @@ func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
 	return nil, fmt.Errorf("plecto: negotiation failed: %w", err)
 }
 
-// Send queues one message made of parts and returns when its bytes have been written to
+// Channel is one named message flow on a Conn. Channels share the connection but have
+// separate queues, so a message held on one does not stop sends on another.
+type Channel struct {
+	c          *Conn
+	cfg        ChannelConfig
+	id         uint32
+	deliveries chan *Delivery
+	parked     []*sendReq // owner goroutine only: sends waiting for credit or queue room
+	tried      bool       // owner goroutine only: the head was refused during this pump
+}
+
+// Channel returns the channel with the given name, or nil if the Conn did not declare it.
+func (c *Conn) Channel(name string) *Channel {
+	for _, ch := range c.chans {
+		if ch.cfg.Name == name {
+			return ch
+		}
+	}
+	return nil
+}
+
+// Send sends on the primary channel. See Channel.Send.
+func (c *Conn) Send(ctx context.Context, parts ...[]byte) error {
+	return c.chans[0].Send(ctx, parts...)
+}
+
+// Receive receives on the primary channel. See Channel.Receive.
+func (c *Conn) Receive(ctx context.Context) (*Delivery, error) { return c.chans[0].Receive(ctx) }
+
+// Send queues one message on the channel made of parts and returns when its bytes have been written to
 // the connection. That is local completion; it does not mean the peer received the message.
 // Send copies parts, so the caller may reuse them at once. A message needs 1 to 64 parts.
 // Empty parts are kept.
@@ -112,21 +161,21 @@ func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
 // message is accepted, Send returns ctx's error and nothing is sent. Accepted bytes cannot
 // be retracted, so if ctx ends afterwards Send still returns ctx's error and the message is
 // still written.
-func (c *Conn) Send(ctx context.Context, parts ...[]byte) error {
+func (ch *Channel) Send(ctx context.Context, parts ...[]byte) error {
 	req, err := newSendReq(ctx, parts)
 	if err != nil {
 		return err
 	}
 	select {
-	case <-c.closed:
-		return c.sendErr()
+	case <-ch.c.closed:
+		return ch.c.sendErr()
 	default:
 	}
 	// The owner can be blocked in a Write, so neither the post nor the wait may ignore ctx.
 	select {
-	case c.cmds <- command{kind: cmdSend, send: req}:
-	case <-c.done:
-		return c.sendErr()
+	case ch.c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
+	case <-ch.c.done:
+		return ch.c.sendErr()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -134,7 +183,7 @@ func (c *Conn) Send(ctx context.Context, parts ...[]byte) error {
 	case err := <-req.reply:
 		return err
 	case <-ctx.Done():
-		c.signal() // wake an idle owner so it drops the canceled request
+		ch.c.signal() // wake an idle owner so it drops the canceled request
 		return ctx.Err()
 	}
 }
@@ -143,21 +192,21 @@ func (c *Conn) Send(ctx context.Context, parts ...[]byte) error {
 // caller calls Release. The connection reads no further frames, CREDIT included, while a
 // delivery is unreleased, so callers must keep releasing. After the peer closes cleanly and queued messages are drained,
 // Receive returns io.EOF. After Close it returns ErrClosed.
-func (c *Conn) Receive(ctx context.Context) (*Delivery, error) {
+func (ch *Channel) Receive(ctx context.Context) (*Delivery, error) {
 	select {
-	case d := <-c.deliveries:
+	case d := <-ch.deliveries:
 		return d, nil
 	default:
 	}
 	select {
-	case d := <-c.deliveries:
+	case d := <-ch.deliveries:
 		return d, nil
-	case <-c.closed:
+	case <-ch.c.closed:
 		select {
-		case d := <-c.deliveries:
+		case d := <-ch.deliveries:
 			return d, nil
 		default:
-			return nil, c.err
+			return nil, ch.c.err
 		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -224,34 +273,59 @@ func (d *Delivery) Release() {
 	})
 }
 
-func (cfg Config) withDefaults() (Config, error) {
-	if cfg.WindowBytes == 0 {
-		cfg.WindowBytes = 1 << 20
-	}
-	if cfg.WindowMessages == 0 {
-		cfg.WindowMessages = 8
-	}
-	if cfg.MaxMessageBytes == 0 {
-		cfg.MaxMessageBytes = min(cfg.WindowBytes, maxMessageBytes)
-	}
+// withDefaults fills defaults and returns the full channel list, primary first.
+func (cfg Config) withDefaults() (Config, []ChannelConfig, error) {
 	if cfg.NegotiationTimeout == 0 {
 		cfg.NegotiationTimeout = 10 * time.Second
 	}
 	if cfg.AssemblyTimeout == 0 {
 		cfg.AssemblyTimeout = 10 * time.Second
 	}
-	switch {
-	case !validChannelName(cfg.Channel):
-		return cfg, errors.New("plecto: invalid channel name")
-	case cfg.WindowBytes > 64<<20 || cfg.WindowMessages > receiveSlots:
-		return cfg, errors.New("plecto: receive window too large")
-	case cfg.MaxMessageBytes > min(cfg.WindowBytes, maxMessageBytes):
-		return cfg, errors.New("plecto: MaxMessageBytes exceeds the window or 16 MiB")
-	case cfg.NegotiationTimeout < 0 || cfg.NegotiationTimeout > time.Hour || cfg.AssemblyTimeout < 0 ||
-		cfg.AssemblyTimeout > time.Hour:
-		return cfg, errors.New("plecto: invalid timeout")
+	if cfg.NegotiationTimeout < 0 || cfg.NegotiationTimeout > time.Hour || cfg.AssemblyTimeout < 0 ||
+		cfg.AssemblyTimeout > time.Hour {
+		return cfg, nil, errors.New("plecto: invalid timeout")
 	}
-	return cfg, nil
+	all := append([]ChannelConfig{{cfg.Channel, cfg.WindowBytes, cfg.WindowMessages, cfg.MaxMessageBytes}},
+		cfg.Channels...)
+	slots := uint32(0)
+	for i, spec := range all {
+		spec, err := spec.withDefaults()
+		if err != nil {
+			return cfg, nil, err
+		}
+		for _, prev := range all[:i] {
+			if prev.Name == spec.Name {
+				return cfg, nil, errors.New("plecto: duplicate channel name")
+			}
+		}
+		all[i] = spec
+		slots += spec.WindowMessages
+	}
+	if slots > receiveSlots {
+		return cfg, nil, errors.New("plecto: channel windows exceed the 32 inbound message slots")
+	}
+	return cfg, all, nil
+}
+
+func (cc ChannelConfig) withDefaults() (ChannelConfig, error) {
+	if cc.WindowBytes == 0 {
+		cc.WindowBytes = 1 << 20
+	}
+	if cc.WindowMessages == 0 {
+		cc.WindowMessages = 8
+	}
+	if cc.MaxMessageBytes == 0 {
+		cc.MaxMessageBytes = min(cc.WindowBytes, maxMessageBytes)
+	}
+	switch {
+	case !validChannelName(cc.Name):
+		return cc, errors.New("plecto: invalid channel name")
+	case cc.WindowBytes > 64<<20 || cc.WindowMessages > receiveSlots:
+		return cc, errors.New("plecto: receive window too large")
+	case cc.MaxMessageBytes > min(cc.WindowBytes, maxMessageBytes):
+		return cc, errors.New("plecto: MaxMessageBytes exceeds the window or 16 MiB")
+	}
+	return cc, nil
 }
 
 func validChannelName(name string) bool {

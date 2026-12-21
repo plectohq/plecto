@@ -18,7 +18,6 @@ import (
 // completion is never handled while a frame write is half done.
 
 const (
-	localChannel    = 1
 	receiveSlots    = 32 // slots 0-31 hold inbound buffers, 32-63 hold outbound buffers
 	maxMessageBytes = 16 << 20
 	maxReadBytes    = 256 // largest metadata read the ABI event can carry
@@ -45,6 +44,7 @@ const (
 type command struct {
 	kind    cmdKind
 	send    *sendReq
+	ch      *Channel
 	op      uint32
 	channel uint32
 }
@@ -108,33 +108,32 @@ type readResult struct {
 
 // owner holds the state that only the owner goroutine may touch.
 type owner struct {
-	core       *coregen.Module
-	started    time.Time
-	now        uint64
-	events     []event
-	writes     []action
-	reads      []action
-	cur        *readState
-	readBusy   bool
-	reqs       chan []byte
-	readDone   chan readResult
-	buffers    map[uint64][]byte
-	slotUsed   [abi.MaxConnections]bool
-	slotGen    [abi.MaxConnections]uint32
-	parked     []*sendReq
-	inflight   map[uint32]*sendReq
-	results    map[uint32]sendResult
-	timers     map[uint64]*time.Timer
-	nextOp     uint32
-	peerReady  bool
-	closing    bool
-	closeSent  bool
-	settled    bool
-	dead       bool
-	stop       bool
-	admitTried bool
-	closeCode  uint32
-	cause      error
+	core      *coregen.Module
+	started   time.Time
+	now       uint64
+	events    []event
+	writes    []action
+	reads     []action
+	cur       *readState
+	readBusy  bool
+	reqs      chan []byte
+	readDone  chan readResult
+	buffers   map[uint64][]byte
+	slotUsed  [abi.MaxConnections]bool
+	slotGen   [abi.MaxConnections]uint32
+	inflight  map[uint32]*sendReq
+	results   map[uint32]sendResult
+	timers    map[uint64]*time.Timer
+	nextOp    uint32
+	peerReady bool
+	closing   bool
+	closeSent bool
+	settled   bool
+	dead      bool
+	stop      bool
+	rr        int // channel the next admission pass starts with
+	closeCode uint32
+	cause     error
 }
 
 func (c *Conn) initOwner() error {
@@ -142,23 +141,33 @@ func (c *Conn) initOwner() error {
 	if core.Xabi_version() != abi.Revision {
 		return errors.New("plecto: generated core ABI revision mismatch")
 	}
-	name := c.cfg.Channel
-	config := make([]byte, abi.ConfigSize+abi.ConfigDeclarationSize+len(name))
+	size := abi.ConfigSize
+	var totalBytes, totalSlots uint64
+	for _, ch := range c.chans {
+		size += abi.ConfigDeclarationSize + len(ch.cfg.Name)
+		totalBytes += uint64(ch.cfg.WindowBytes)
+		totalSlots += uint64(ch.cfg.WindowMessages)
+	}
+	config := make([]byte, size)
 	le := binary.LittleEndian
 	le.PutUint32(config[abi.ConfigConnectionSlots:], 1)
-	le.PutUint32(config[abi.ConfigDeclarationCount:], 1)
+	le.PutUint32(config[abi.ConfigDeclarationCount:], uint32(len(c.chans)))
 	le.PutUint32(config[abi.ConfigNegotiationTimeoutMicros:], uint32(c.cfg.NegotiationTimeout.Microseconds()))
-	le.PutUint64(config[abi.ConfigReceivePayloadLow:], uint64(c.cfg.WindowBytes))
-	le.PutUint64(config[abi.ConfigReceiveSlotsLow:], uint64(c.cfg.WindowMessages))
-	le.PutUint64(config[abi.ConfigReceiveMetadataLow:], uint64(c.cfg.WindowMessages)*512)
+	le.PutUint64(config[abi.ConfigReceivePayloadLow:], totalBytes)
+	le.PutUint64(config[abi.ConfigReceiveSlotsLow:], totalSlots)
+	le.PutUint64(config[abi.ConfigReceiveMetadataLow:], totalSlots*512)
 	le.PutUint64(config[abi.ConfigAssemblyTimeoutMicrosLow:], uint64(c.cfg.AssemblyTimeout.Microseconds()))
-	decl := config[abi.ConfigSize:]
-	le.PutUint32(decl[abi.ConfigDeclarationChannel:], localChannel)
-	le.PutUint32(decl[abi.ConfigDeclarationWindowBytes:], c.cfg.WindowBytes)
-	le.PutUint32(decl[abi.ConfigDeclarationWindowMessages:], c.cfg.WindowMessages)
-	le.PutUint32(decl[abi.ConfigDeclarationMessageBytes:], c.cfg.MaxMessageBytes)
-	le.PutUint32(decl[abi.ConfigDeclarationNameBytes:], uint32(len(name)))
-	copy(decl[abi.ConfigDeclarationSize:], name)
+	next := abi.ConfigSize
+	for _, ch := range c.chans {
+		decl := config[next:]
+		le.PutUint32(decl[abi.ConfigDeclarationChannel:], ch.id)
+		le.PutUint32(decl[abi.ConfigDeclarationWindowBytes:], ch.cfg.WindowBytes)
+		le.PutUint32(decl[abi.ConfigDeclarationWindowMessages:], ch.cfg.WindowMessages)
+		le.PutUint32(decl[abi.ConfigDeclarationMessageBytes:], ch.cfg.MaxMessageBytes)
+		le.PutUint32(decl[abi.ConfigDeclarationNameBytes:], uint32(len(ch.cfg.Name)))
+		copy(decl[abi.ConfigDeclarationSize:], ch.cfg.Name)
+		next += abi.ConfigDeclarationSize + len(ch.cfg.Name)
+	}
 	mem := *core.Xmemory().Slice()
 	copy(mem[core.Xregion(abi.RegionConfig):], config)
 	if status := core.Xinit(int32(len(config))); status != 0 {
@@ -210,7 +219,7 @@ func (c *Conn) readLoop() {
 func (c *Conn) onCommand(cmd command) {
 	switch cmd.kind {
 	case cmdSend:
-		c.parked = append(c.parked, cmd.send)
+		cmd.ch.parked = append(cmd.ch.parked, cmd.send)
 	case cmdClose:
 		c.stop = true
 		c.beginClose(abi.CloseCanceled)
@@ -303,20 +312,24 @@ func (c *Conn) takeReleases() {
 
 // dropCanceled fails waiting sends whose context ended before the core accepted them.
 func (c *Conn) dropCanceled() {
-	kept := c.parked[:0]
-	for _, r := range c.parked {
-		if err := r.ctx.Err(); err != nil {
-			c.finishReq(r, err)
-			continue
+	for _, ch := range c.chans {
+		kept := ch.parked[:0]
+		for _, r := range ch.parked {
+			if err := r.ctx.Err(); err != nil {
+				c.finishReq(r, err)
+				continue
+			}
+			kept = append(kept, r)
 		}
-		kept = append(kept, r)
+		clear(ch.parked[len(kept):])
+		ch.parked = kept
 	}
-	clear(c.parked[len(kept):])
-	c.parked = kept
 }
 
 func (c *Conn) pump() {
-	c.admitTried = false
+	for _, ch := range c.chans {
+		ch.tried = false
+	}
 	c.dropCanceled()
 	for {
 		switch {
@@ -464,6 +477,10 @@ func (c *Conn) deliver(a action) {
 	total := le.Uint32(a.meta[abi.ActionDeliverPayloadBytes:])
 	count := le.Uint32(a.meta[abi.ActionDeliverPartCount:])
 	buf, ok := c.buffers[bufferKey(slot, gen)]
+	if a.channel < 1 || int(a.channel) > len(c.chans) {
+		c.fatal(errors.New("plecto: delivery on an unknown channel"))
+		return
+	}
 	if !ok || uint32(len(buf)) != total || count == 0 || count > 64 || len(a.meta) < abi.ActionDeliverSize+int(count)*4 {
 		c.fatal(errors.New("plecto: invalid delivery from core"))
 		return
@@ -480,7 +497,7 @@ func (c *Conn) deliver(a action) {
 		cursor += n
 	}
 	select {
-	case c.deliveries <- &Delivery{c: c, op: a.op, parts: parts}:
+	case c.chans[a.channel-1].deliveries <- &Delivery{c: c, op: a.op, parts: parts}:
 	default:
 		c.fatal(errors.New("plecto: delivery queue overflow"))
 	}
@@ -558,21 +575,38 @@ func (c *Conn) kickRead() {
 	c.reqs <- cr.buf
 }
 
-// admit offers the oldest waiting send to the core. It reports whether it made progress.
+// admit offers the oldest waiting send of one channel to the core, starting with the channel
+// after the last one served. It reports whether it made progress. A channel whose head waits
+// for credit does not hold up the others.
 func (c *Conn) admit() bool {
-	if !c.peerReady || c.closing || c.admitTried || len(c.parked) == 0 {
+	if !c.peerReady || c.closing {
 		return false
 	}
-	r := c.parked[0]
+	for i := range c.chans {
+		idx := (c.rr + i) % len(c.chans)
+		ch := c.chans[idx]
+		if ch.tried || len(ch.parked) == 0 {
+			continue
+		}
+		if c.admitHead(ch) {
+			c.rr = (idx + 1) % len(c.chans)
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Conn) admitHead(ch *Channel) bool {
+	r := ch.parked[0]
 	if err := r.ctx.Err(); err != nil {
-		c.parked = c.parked[1:]
+		ch.parked = ch.parked[1:]
 		c.finishReq(r, err)
 		return true
 	}
 	if !r.assigned {
 		var ok bool
 		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.buf); !ok {
-			c.admitTried = true
+			ch.tried = true
 			return false
 		}
 		r.assigned = true
@@ -588,29 +622,29 @@ func (c *Conn) admit() bool {
 	for i, n := range r.lengths {
 		le.PutUint32(meta[abi.EventSubmitSendPartLength0+i*4:], n)
 	}
-	c.step(event{kind: abi.EventSubmitSend, op: r.op, channel: localChannel, meta: meta})
+	c.step(event{kind: abi.EventSubmitSend, op: r.op, channel: ch.id, meta: meta})
 	res, ok := c.results[r.op]
 	delete(c.results, r.op)
 	if !ok || c.closing {
 		return false // the core ended or the stream closed; markSettled fails the send
 	}
 	if res.accepted == 1 {
-		c.parked = c.parked[1:]
+		ch.parked = ch.parked[1:]
 		c.inflight[r.op] = r
 		return true
 	}
 	switch res.reason {
 	case reasonNotReady, reasonBusy, reasonCredit:
-		c.admitTried = true // wait for credit or queue room, then retry
+		ch.tried = true // wait for credit or queue room, then retry
 		return false
 	case reasonMsgLimit, reasonFrame:
-		c.parked = c.parked[1:]
+		ch.parked = ch.parked[1:]
 		c.finishReq(r, ErrMessageTooLarge)
 	case reasonUnmatched:
-		c.parked = c.parked[1:]
+		ch.parked = ch.parked[1:]
 		c.finishReq(r, errors.New("plecto: peer did not declare this channel"))
 	default:
-		c.parked = c.parked[1:]
+		ch.parked = ch.parked[1:]
 		c.finishReq(r, fmt.Errorf("plecto: send rejected (reason %d)", res.reason))
 	}
 	return true
@@ -635,14 +669,16 @@ func (c *Conn) markSettled(err error) {
 	for key := range c.timers {
 		c.disarm(key)
 	}
-	for _, r := range c.parked {
-		c.finishReq(r, c.sendErrFor(err))
+	for _, ch := range c.chans {
+		for _, r := range ch.parked {
+			c.finishReq(r, c.sendErrFor(err))
+		}
+		ch.parked = nil
 	}
 	for op, r := range c.inflight {
 		delete(c.inflight, op)
 		c.finishReq(r, c.sendErrFor(err))
 	}
-	c.parked = nil
 	close(c.closed)
 }
 

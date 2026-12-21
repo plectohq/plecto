@@ -1,0 +1,706 @@
+package plecto
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/plectohq/plecto/internal/abi"
+	coregen "github.com/plectohq/plecto/internal/coregen"
+)
+
+// This file is the host for the generated reference core. One owner goroutine (run) holds
+// the core, because the core is not safe for concurrent use. One reader goroutine (readLoop)
+// performs the blocking reads the core asks for. Writes run on the owner, so a read
+// completion is never handled while a frame write is half done.
+
+const (
+	localChannel    = 1
+	maxMessageBytes = 16 << 20
+	maxReadBytes    = 256 // largest metadata read the ABI event can carry
+	negotiationKey  = uint64(1) << 32
+	noBuffer        = ^uint32(0)
+
+	reasonNotReady  = 1
+	reasonBusy      = 2
+	reasonUnmatched = 3
+	reasonMsgLimit  = 4
+	reasonFrame     = 5
+	reasonCredit    = 6
+)
+
+type cmdKind int
+
+const (
+	cmdSend cmdKind = iota
+	cmdCancel
+	cmdRelease
+	cmdClose
+	cmdNegotiationExpired
+	cmdAssemblyExpired
+)
+
+type command struct {
+	kind    cmdKind
+	send    *sendReq
+	op      uint32
+	channel uint32
+}
+
+type sendReq struct {
+	ctx      context.Context
+	buf      []byte
+	lengths  []uint32
+	reply    chan error
+	op       uint32
+	slot     uint32
+	gen      uint32
+	assigned bool
+}
+
+func newSendReq(ctx context.Context, parts [][]byte) (*sendReq, error) {
+	if len(parts) < 1 || len(parts) > 64 {
+		return nil, errors.New("plecto: a message needs 1 to 64 parts")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	total := 0
+	for _, p := range parts {
+		total += len(p)
+		if total > maxMessageBytes {
+			return nil, ErrMessageTooLarge
+		}
+	}
+	r := &sendReq{ctx: ctx, buf: make([]byte, 0, total), lengths: make([]uint32, len(parts)), reply: make(chan error, 1)}
+	for i, p := range parts {
+		r.buf = append(r.buf, p...)
+		r.lengths[i] = uint32(len(p))
+	}
+	return r, nil
+}
+
+type event struct {
+	kind, op, channel uint32
+	meta              []byte
+}
+
+type action struct {
+	kind, op, channel uint32
+	meta              []byte
+}
+
+type sendResult struct{ accepted, reason uint32 }
+
+type readState struct {
+	act                 action
+	buf                 []byte
+	slot, gen, capacity uint32
+	offset              uint32
+}
+
+type readResult struct {
+	n   int
+	err error
+}
+
+// owner holds the state that only the owner goroutine may touch.
+type owner struct {
+	core       *coregen.Module
+	started    time.Time
+	now        uint64
+	events     []event
+	writes     []action
+	reads      []action
+	cur        *readState
+	readBusy   bool
+	reqs       chan []byte
+	readDone   chan readResult
+	buffers    map[uint64][]byte
+	slotUsed   [abi.MaxConnections]bool
+	slotGen    [abi.MaxConnections]uint32
+	parked     []*sendReq
+	inflight   map[uint32]*sendReq
+	results    map[uint32]sendResult
+	timers     map[uint64]*time.Timer
+	nextOp     uint32
+	peerReady  bool
+	closing    bool
+	closeSent  bool
+	settled    bool
+	dead       bool
+	stop       bool
+	admitTried bool
+	closeCode  uint32
+	cause      error
+}
+
+func (c *Conn) initOwner() error {
+	core := coregen.New()
+	if core.Xabi_version() != abi.Revision {
+		return errors.New("plecto: generated core ABI revision mismatch")
+	}
+	name := c.cfg.Channel
+	config := make([]byte, abi.ConfigSize+abi.ConfigDeclarationSize+len(name))
+	le := binary.LittleEndian
+	le.PutUint32(config[abi.ConfigConnectionSlots:], 1)
+	le.PutUint32(config[abi.ConfigDeclarationCount:], 1)
+	le.PutUint32(config[abi.ConfigNegotiationTimeoutMicros:], uint32(c.cfg.NegotiationTimeout.Microseconds()))
+	le.PutUint64(config[abi.ConfigReceivePayloadLow:], uint64(c.cfg.WindowBytes))
+	le.PutUint64(config[abi.ConfigReceiveSlotsLow:], uint64(c.cfg.WindowMessages))
+	le.PutUint64(config[abi.ConfigReceiveMetadataLow:], uint64(c.cfg.WindowMessages)*512)
+	le.PutUint64(config[abi.ConfigAssemblyTimeoutMicrosLow:], uint64(c.cfg.AssemblyTimeout.Microseconds()))
+	decl := config[abi.ConfigSize:]
+	le.PutUint32(decl[abi.ConfigDeclarationChannel:], localChannel)
+	le.PutUint32(decl[abi.ConfigDeclarationWindowBytes:], c.cfg.WindowBytes)
+	le.PutUint32(decl[abi.ConfigDeclarationWindowMessages:], c.cfg.WindowMessages)
+	le.PutUint32(decl[abi.ConfigDeclarationMessageBytes:], c.cfg.MaxMessageBytes)
+	le.PutUint32(decl[abi.ConfigDeclarationNameBytes:], uint32(len(name)))
+	copy(decl[abi.ConfigDeclarationSize:], name)
+	mem := *core.Xmemory().Slice()
+	copy(mem[core.Xregion(abi.RegionConfig):], config)
+	if status := core.Xinit(int32(len(config))); status != 0 {
+		return fmt.Errorf("plecto: core rejected the configuration (%d)", status)
+	}
+	c.owner = owner{
+		core: core, started: time.Now(), reqs: make(chan []byte, 1), readDone: make(chan readResult, 1),
+		buffers: make(map[uint64][]byte), inflight: make(map[uint32]*sendReq),
+		results: make(map[uint32]sendResult), timers: make(map[uint64]*time.Timer),
+	}
+	return nil
+}
+
+// run is the owner goroutine.
+func (c *Conn) run() {
+	defer close(c.done)
+	c.events = append(c.events, event{kind: abi.EventAttach})
+	c.pump()
+	for !(c.stop && c.settled) {
+		select {
+		case cmd := <-c.cmds:
+			c.onCommand(cmd)
+		case r := <-c.readDone:
+			c.onRead(r)
+		}
+		c.pump()
+	}
+}
+
+// readLoop performs the one outstanding read the owner requests.
+func (c *Conn) readLoop() {
+	for {
+		select {
+		case buf := <-c.reqs:
+			n, err := io.ReadFull(c.nc, buf)
+			select {
+			case c.readDone <- readResult{n: n, err: err}:
+			case <-c.done:
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
+func (c *Conn) onCommand(cmd command) {
+	switch cmd.kind {
+	case cmdSend:
+		c.parked = append(c.parked, cmd.send)
+	case cmdCancel:
+		for i, r := range c.parked {
+			if r == cmd.send {
+				c.parked = append(c.parked[:i:i], c.parked[i+1:]...)
+				c.finishReq(r, r.ctx.Err())
+				break
+			}
+		}
+	case cmdRelease:
+		c.events = append(c.events, event{kind: abi.EventDeliveryReleased, op: cmd.op})
+	case cmdClose:
+		c.stop = true
+		c.beginClose(abi.CloseCanceled)
+	case cmdNegotiationExpired:
+		if c.disarm(negotiationKey) {
+			c.events = append(c.events, event{kind: abi.EventNegotiationExpired})
+		}
+	case cmdAssemblyExpired:
+		if c.disarm(uint64(cmd.op)) {
+			c.events = append(c.events, event{kind: abi.EventAssemblyExpired, op: cmd.op, channel: cmd.channel})
+		}
+	}
+}
+
+func (c *Conn) onRead(r readResult) {
+	cr := c.cur
+	c.cur, c.readBusy = nil, false
+	payload := cr.act.kind == abi.ActionReadPayload
+	if c.closing || r.err != nil {
+		if payload {
+			c.freeBuffer(cr.slot, cr.gen)
+		}
+		if c.closing {
+			return
+		}
+		reason := readCloseReason(r, cr)
+		if reason == abi.CloseReadError {
+			c.beginClose(reason, fmt.Errorf("plecto: read: %w", r.err))
+			return
+		}
+		c.beginClose(reason)
+		return
+	}
+	if !payload {
+		c.events = append(c.events, event{kind: abi.EventMetadataRead, op: cr.act.op, meta: cr.buf})
+		return
+	}
+	meta := make([]byte, abi.EventPayloadCompleteSize)
+	le := binary.LittleEndian
+	le.PutUint32(meta[abi.EventPayloadCompleteBufferCapacityBytes:], cr.capacity)
+	le.PutUint32(meta[abi.EventPayloadCompleteBufferSlot:], cr.slot)
+	le.PutUint32(meta[abi.EventPayloadCompleteBufferGeneration:], cr.gen)
+	le.PutUint32(meta[abi.EventPayloadCompleteBufferOffset:], cr.offset)
+	le.PutUint32(meta[abi.EventPayloadCompleteWrittenBytes:], uint32(len(cr.buf)))
+	c.events = append(c.events, event{kind: abi.EventPayloadComplete, op: cr.act.op, meta: meta})
+}
+
+// readCloseReason maps a failed read to a transport_closed reason. EOF with no bytes at a
+// frame boundary is a clean close; the core reports truncation if negotiation was unfinished.
+func readCloseReason(r readResult, cr *readState) uint32 {
+	switch {
+	case errors.Is(r.err, io.EOF) && cr.act.kind == abi.ActionReadHeader:
+		return abi.CloseEof
+	case errors.Is(r.err, io.EOF), errors.Is(r.err, io.ErrUnexpectedEOF):
+		return abi.CloseTruncated
+	}
+	return abi.CloseReadError
+}
+
+// beginClose stops new I/O and closes the stream. The core hears of the closure once the
+// reader has settled. cause, if given, is the error to report instead of the reason's.
+func (c *Conn) beginClose(reason uint32, cause ...error) {
+	if c.closing {
+		return
+	}
+	c.closing, c.closeCode = true, reason
+	if len(cause) > 0 {
+		c.cause = cause[0]
+	}
+	c.events, c.writes, c.reads = nil, nil, nil
+	_ = c.nc.Close()
+}
+
+// fatal ends the core instance after an ABI failure that no further step can recover from.
+func (c *Conn) fatal(err error) {
+	c.dead = true
+	c.beginClose(abi.CloseCanceled, err)
+}
+
+func (c *Conn) pump() {
+	c.admitTried = false
+	for {
+		switch {
+		case c.closing && !c.readBusy && !c.closeSent:
+			c.closeSent = true
+			if c.dead {
+				c.markSettled(c.cause)
+				continue
+			}
+			c.step(event{kind: abi.EventTransportClosed, meta: u32(c.closeCode)})
+		case len(c.events) > 0:
+			ev := c.events[0]
+			c.events = c.events[1:]
+			c.step(ev)
+		case len(c.writes) > 0:
+			a := c.writes[0]
+			c.writes = c.writes[1:]
+			c.doWrite(a)
+		case c.admit():
+		default:
+			c.kickRead()
+			if c.closing && !c.readBusy && !c.closeSent {
+				continue // kickRead hit a fatal error
+			}
+			return
+		}
+	}
+}
+
+// step gives the core one event and dispatches the actions it returns.
+func (c *Conn) step(ev event) {
+	if c.dead {
+		return
+	}
+	le := binary.LittleEndian
+	rec := make([]byte, abi.RecordSize)
+	le.PutUint32(rec[abi.RecordKind:], ev.kind)
+	le.PutUint32(rec[abi.RecordOperationID:], ev.op)
+	le.PutUint32(rec[abi.RecordGeneration:], 1)
+	le.PutUint32(rec[abi.RecordLocalChannelID:], ev.channel)
+	le.PutUint32(rec[abi.RecordMetadataBytes:], uint32(len(ev.meta)))
+	mem := *c.core.Xmemory().Slice()
+	copy(mem[c.core.Xregion(abi.RegionEvents):], rec)
+	copy(mem[c.core.Xregion(abi.RegionInputMetadata):], ev.meta)
+	elapsed := uint64(time.Since(c.started).Microseconds())
+	if elapsed <= c.now {
+		elapsed = c.now + 1
+	}
+	c.now = elapsed
+	count := int(c.core.Xstep(1, int32(len(ev.meta)), int32(uint32(c.now)), int32(uint32(c.now>>32))))
+	if count < 0 || count > abi.ActionsPerEvent {
+		c.fatal(fmt.Errorf("plecto: core step returned %d", count))
+		return
+	}
+	actions := make([]action, count)
+	for i := range actions {
+		start := c.core.Xregion(abi.RegionActions) + int32(i*abi.RecordSize)
+		r := mem[start : start+abi.RecordSize]
+		actions[i] = action{
+			kind: le.Uint32(r[abi.RecordKind:]), op: le.Uint32(r[abi.RecordOperationID:]),
+			channel: le.Uint32(r[abi.RecordLocalChannelID:]),
+		}
+		off, n := le.Uint32(r[abi.RecordMetadataOffset:]), le.Uint32(r[abi.RecordMetadataBytes:])
+		if n == 0 {
+			continue
+		}
+		if off > abi.CapacityOutputMetadata || n > abi.CapacityOutputMetadata-off {
+			c.fatal(errors.New("plecto: core action metadata exceeds its region"))
+			return
+		}
+		region := c.core.Xregion(abi.RegionOutputMetadata)
+		actions[i].meta = append([]byte(nil), mem[region+int32(off):region+int32(off+n)]...)
+	}
+	for _, a := range actions {
+		c.dispatch(a)
+	}
+}
+
+func (c *Conn) dispatch(a action) {
+	le := binary.LittleEndian
+	switch a.kind {
+	case abi.ActionReadHeader, abi.ActionReadHello, abi.ActionReadDeclaration, abi.ActionReadDataMetadata,
+		abi.ActionReadPayload:
+		if !c.closing {
+			c.reads = append(c.reads, a)
+		}
+	case abi.ActionWriteFrame, abi.ActionWriteDataFrame:
+		if !c.closing {
+			c.writes = append(c.writes, a)
+		}
+	case abi.ActionPeerReady:
+		if !c.peerReady {
+			c.peerReady = true
+			close(c.ready)
+		}
+	case abi.ActionDeliver:
+		c.deliver(a)
+	case abi.ActionReleaseBuffer:
+		c.freeBuffer(le.Uint32(a.meta[abi.ActionReleaseBufferBufferSlot:]),
+			le.Uint32(a.meta[abi.ActionReleaseBufferBufferGeneration:]))
+	case abi.ActionPeerClosed:
+		c.markSettled(c.closeErr(le.Uint32(a.meta[abi.ActionPeerClosedReason:])))
+	case abi.ActionNegotiationDeadline:
+		micros := uint64(le.Uint32(a.meta[abi.ActionNegotiationDeadlineMicrosLow:])) |
+			uint64(le.Uint32(a.meta[abi.ActionNegotiationDeadlineMicrosHigh:]))<<32
+		c.arm(negotiationKey, micros, command{kind: cmdNegotiationExpired})
+	case abi.ActionAssemblyDeadline:
+		micros := uint64(le.Uint32(a.meta[abi.ActionAssemblyDeadlineMicrosLow:])) |
+			uint64(le.Uint32(a.meta[abi.ActionAssemblyDeadlineMicrosHigh:]))<<32
+		if micros == 0 {
+			c.disarm(uint64(a.op))
+			return
+		}
+		c.arm(uint64(a.op), micros, command{kind: cmdAssemblyExpired, op: a.op, channel: a.channel})
+	case abi.ActionSendResult:
+		c.results[a.op] = sendResult{
+			accepted: le.Uint32(a.meta[abi.ActionSendResultResult:]),
+			reason:   le.Uint32(a.meta[abi.ActionSendResultReason:]),
+		}
+	case abi.ActionSendLocalDone:
+		r := c.inflight[a.op]
+		delete(c.inflight, a.op)
+		if r == nil {
+			return
+		}
+		if le.Uint32(a.meta[abi.ActionSendLocalDoneResult:]) == 1 {
+			r.reply <- nil
+			return
+		}
+		r.reply <- c.sendErrFor(c.closeErr(abi.CloseCanceled))
+	case abi.ActionAbortStream:
+		c.beginClose(abi.CloseCanceled)
+	case abi.ActionAttachRefused:
+		c.beginClose(abi.CloseCanceled, errors.New("plecto: receive budget refused the connection"))
+	case abi.ActionRemoteReady:
+	default:
+		c.fatal(fmt.Errorf("plecto: unsupported core action %d", a.kind))
+	}
+}
+
+func (c *Conn) deliver(a action) {
+	le := binary.LittleEndian
+	slot := le.Uint32(a.meta[abi.ActionDeliverBufferSlot:])
+	gen := le.Uint32(a.meta[abi.ActionDeliverBufferGeneration:])
+	total := le.Uint32(a.meta[abi.ActionDeliverPayloadBytes:])
+	count := le.Uint32(a.meta[abi.ActionDeliverPartCount:])
+	buf, ok := c.buffers[bufferKey(slot, gen)]
+	if !ok || uint32(len(buf)) != total || count == 0 || count > 64 || len(a.meta) < abi.ActionDeliverSize+int(count)*4 {
+		c.fatal(errors.New("plecto: invalid delivery from core"))
+		return
+	}
+	parts := make([][]byte, count)
+	cursor := uint32(0)
+	for i := range parts {
+		n := le.Uint32(a.meta[abi.ActionDeliverSize+i*4:])
+		if n > total-cursor {
+			c.fatal(errors.New("plecto: delivery part exceeds its buffer"))
+			return
+		}
+		parts[i] = buf[cursor : cursor+n : cursor+n]
+		cursor += n
+	}
+	select {
+	case c.deliveries <- &Delivery{c: c, op: a.op, parts: parts}:
+	default:
+		c.fatal(errors.New("plecto: delivery queue overflow"))
+	}
+}
+
+func (c *Conn) doWrite(a action) {
+	frame := a.meta
+	if a.kind == abi.ActionWriteDataFrame {
+		le := binary.LittleEndian
+		slot := le.Uint32(a.meta[abi.ActionWriteDataFrameBufferSlot:])
+		gen := le.Uint32(a.meta[abi.ActionWriteDataFrameBufferGeneration:])
+		offset := int(le.Uint32(a.meta[abi.ActionWriteDataFrameBufferOffset:]))
+		payload := int(le.Uint32(a.meta[abi.ActionWriteDataFramePayloadBytes:]))
+		buf, ok := c.buffers[bufferKey(slot, gen)]
+		prefix := abi.WireHeaderBytes + int(binary.BigEndian.Uint32(a.meta[8:12])) - payload
+		if !ok || prefix < abi.WireHeaderBytes || prefix > 272 || offset+payload > len(buf) {
+			c.fatal(errors.New("plecto: DATA action does not match its pinned buffer"))
+			return
+		}
+		c.step(event{kind: abi.EventSendWriteStarted, op: le.Uint32(a.meta[abi.ActionWriteDataFrameSendOperationID:])})
+		frame = append(append([]byte(nil), a.meta[:prefix]...), buf[offset:offset+payload]...)
+	}
+	if c.closing || len(frame) == 0 {
+		return
+	}
+	n, err := c.nc.Write(frame)
+	if err != nil {
+		c.beginClose(abi.CloseWriteError, fmt.Errorf("plecto: write: %w", err))
+		return
+	}
+	c.step(event{kind: abi.EventWriteComplete, op: a.op, meta: u32(uint32(n))})
+}
+
+// kickRead starts the next read the core asked for, if the reader is idle.
+func (c *Conn) kickRead() {
+	if c.readBusy || c.closing || len(c.reads) == 0 {
+		return
+	}
+	a := c.reads[0]
+	c.reads = c.reads[1:]
+	cr := &readState{act: a}
+	le := binary.LittleEndian
+	if a.kind != abi.ActionReadPayload {
+		want := le.Uint32(a.meta[abi.ActionReadHeaderWantedBytes:])
+		if want < 1 || want > maxReadBytes {
+			c.fatal(fmt.Errorf("plecto: invalid read size %d", want))
+			return
+		}
+		cr.buf = make([]byte, want)
+	} else {
+		cr.capacity = le.Uint32(a.meta[abi.ActionReadPayloadBufferCapacityBytes:])
+		cr.slot = le.Uint32(a.meta[abi.ActionReadPayloadBufferSlot:])
+		cr.gen = le.Uint32(a.meta[abi.ActionReadPayloadBufferGeneration:])
+		cr.offset = le.Uint32(a.meta[abi.ActionReadPayloadBufferOffset:])
+		want := le.Uint32(a.meta[abi.ActionReadPayloadWantedBytes:])
+		if cr.capacity > maxMessageBytes {
+			c.fatal(errors.New("plecto: payload request exceeds the message limit"))
+			return
+		}
+		if cr.slot == noBuffer && cr.gen == 0 {
+			var ok bool
+			if cr.slot, cr.gen, ok = c.alloc(make([]byte, cr.capacity)); !ok {
+				c.fatal(errors.New("plecto: receive buffer slots exhausted"))
+				return
+			}
+		}
+		buf, ok := c.buffers[bufferKey(cr.slot, cr.gen)]
+		if !ok || uint32(len(buf)) != cr.capacity || uint64(cr.offset)+uint64(want) > uint64(cr.capacity) {
+			c.fatal(errors.New("plecto: payload request names an invalid buffer"))
+			return
+		}
+		cr.buf = buf[cr.offset : cr.offset+want]
+	}
+	c.cur, c.readBusy = cr, true
+	c.reqs <- cr.buf
+}
+
+// admit offers the oldest waiting send to the core. It reports whether it made progress.
+func (c *Conn) admit() bool {
+	if !c.peerReady || c.closing || c.admitTried || len(c.parked) == 0 {
+		return false
+	}
+	r := c.parked[0]
+	if err := r.ctx.Err(); err != nil {
+		c.parked = c.parked[1:]
+		c.finishReq(r, err)
+		return true
+	}
+	if !r.assigned {
+		var ok bool
+		if r.slot, r.gen, ok = c.alloc(r.buf); !ok {
+			c.admitTried = true
+			return false
+		}
+		r.assigned = true
+	}
+	c.nextOp++
+	r.op = c.nextOp
+	meta := make([]byte, abi.EventSubmitSendPartLength0+len(r.lengths)*4)
+	le := binary.LittleEndian
+	le.PutUint32(meta[abi.EventSubmitSendBufferSlot:], r.slot)
+	le.PutUint32(meta[abi.EventSubmitSendBufferGeneration:], r.gen)
+	le.PutUint32(meta[abi.EventSubmitSendPayloadBytes:], uint32(len(r.buf)))
+	le.PutUint32(meta[abi.EventSubmitSendPartCount:], uint32(len(r.lengths)))
+	for i, n := range r.lengths {
+		le.PutUint32(meta[abi.EventSubmitSendPartLength0+i*4:], n)
+	}
+	c.step(event{kind: abi.EventSubmitSend, op: r.op, channel: localChannel, meta: meta})
+	res, ok := c.results[r.op]
+	delete(c.results, r.op)
+	if !ok || c.closing {
+		return false // the core ended or the stream closed; markSettled fails the send
+	}
+	if res.accepted == 1 {
+		c.parked = c.parked[1:]
+		c.inflight[r.op] = r
+		return true
+	}
+	switch res.reason {
+	case reasonNotReady, reasonBusy, reasonCredit:
+		c.admitTried = true // wait for credit or queue room, then retry
+		return false
+	case reasonMsgLimit, reasonFrame:
+		c.parked = c.parked[1:]
+		c.finishReq(r, ErrMessageTooLarge)
+	case reasonUnmatched:
+		c.parked = c.parked[1:]
+		c.finishReq(r, errors.New("plecto: peer did not declare this channel"))
+	default:
+		c.parked = c.parked[1:]
+		c.finishReq(r, fmt.Errorf("plecto: send rejected (reason %d)", res.reason))
+	}
+	return true
+}
+
+func (c *Conn) finishReq(r *sendReq, err error) {
+	if r.assigned {
+		c.freeBuffer(r.slot, r.gen)
+	}
+	select {
+	case r.reply <- err:
+	default:
+	}
+}
+
+// markSettled records the final close error and fails every send that never completed.
+func (c *Conn) markSettled(err error) {
+	if c.settled {
+		return
+	}
+	c.settled, c.err = true, err
+	for key := range c.timers {
+		c.disarm(key)
+	}
+	for _, r := range c.parked {
+		c.finishReq(r, c.sendErrFor(err))
+	}
+	for op, r := range c.inflight {
+		delete(c.inflight, op)
+		c.finishReq(r, c.sendErrFor(err))
+	}
+	c.parked = nil
+	close(c.closed)
+}
+
+func (c *Conn) sendErrFor(err error) error {
+	if err == nil || errors.Is(err, io.EOF) {
+		return ErrClosed
+	}
+	return err
+}
+
+func (c *Conn) closeErr(reason uint32) error {
+	switch {
+	case c.local.Load():
+		return ErrClosed
+	case c.cause != nil:
+		return c.cause
+	}
+	switch reason {
+	case abi.CloseEof:
+		return io.EOF
+	case abi.CloseTruncated:
+		return ErrTruncated
+	case abi.CloseProtocol:
+		return ErrProtocol
+	case abi.CloseTimeout:
+		return ErrTimeout
+	}
+	return fmt.Errorf("plecto: transport closed (reason %d)", reason)
+}
+
+func (c *Conn) arm(key, micros uint64, cmd command) {
+	c.disarm(key)
+	d := time.Millisecond // margin so the timer never fires before the core's deadline
+	if micros > c.now {
+		d += time.Duration(micros-c.now) * time.Microsecond
+	}
+	c.timers[key] = time.AfterFunc(d, func() { c.post(cmd) })
+}
+
+// disarm stops a timer and reports whether it was armed.
+func (c *Conn) disarm(key uint64) bool {
+	t, ok := c.timers[key]
+	if ok {
+		t.Stop()
+		delete(c.timers, key)
+	}
+	return ok
+}
+
+func bufferKey(slot, gen uint32) uint64 { return uint64(slot)<<32 | uint64(gen) }
+
+// alloc pins buf under a free slot and a fresh generation.
+func (c *Conn) alloc(buf []byte) (uint32, uint32, bool) {
+	for slot := range c.slotUsed {
+		if c.slotUsed[slot] || c.slotGen[slot] == ^uint32(0) {
+			continue
+		}
+		c.slotUsed[slot] = true
+		c.slotGen[slot]++
+		c.buffers[bufferKey(uint32(slot), c.slotGen[slot])] = buf
+		return uint32(slot), c.slotGen[slot], true
+	}
+	return 0, 0, false
+}
+
+// freeBuffer drops a pinned buffer. Unknown handles are ignored, so it is safe to repeat.
+func (c *Conn) freeBuffer(slot, gen uint32) {
+	if _, ok := c.buffers[bufferKey(slot, gen)]; ok && slot < uint32(len(c.slotUsed)) {
+		delete(c.buffers, bufferKey(slot, gen))
+		c.slotUsed[slot] = false
+	}
+}
+
+func u32(v uint32) []byte {
+	b := make([]byte, 4)
+	binary.LittleEndian.PutUint32(b, v)
+	return b
+}

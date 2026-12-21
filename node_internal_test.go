@@ -500,3 +500,37 @@ func TestNodeTrySendSaturationStaysWithinLimits(t *testing.T) {
 	}
 	accountsZero(t, n)
 }
+
+// The reference budget must never show room while the reference it paid for is still live: between the
+// live count dropping and the slot returning, the budget may be higher than the live count, never lower.
+func TestUnrefReturnsBudgetAfterLiveCountDrops(t *testing.T) {
+	pin := &pinBudget{bytes: gauge{limit: 1 << 20}, refs: gauge{limit: 3}}
+	src := &payloadSrc{parts: [][]byte{[]byte("abc")}, total: 3, pin: pin}
+	pl := src.get() // the caller's reference
+	if pl == nil || !pl.ref() || !pl.ref() {
+		t.Fatal("could not take three references")
+	}
+	if pin.refs.take(1) {
+		t.Fatal("a fourth reference was admitted")
+	}
+	var checks int
+	unrefGap = func(p *payload) {
+		checks++
+		if live, budget := int64(p.refs.Load()), pin.refs.used.Load(); budget < live {
+			t.Errorf("budget counts %d references while %d are live", budget, live)
+		}
+		if pin.refs.take(1) { // a concurrent admission in the gap must not exceed the cap
+			if live := int64(p.refs.Load()); live+1 > 3 {
+				t.Errorf("admission in the gap gave %d live references, cap 3", live+1)
+			}
+			pin.refs.used.Add(-1)
+		}
+	}
+	defer func() { unrefGap = nil }()
+	for range 3 {
+		pl.unref()
+	}
+	if checks != 3 || pin.refs.used.Load() != 0 || pin.bytes.used.Load() != 0 {
+		t.Fatalf("%d checks, %d references and %d bytes left", checks, pin.refs.used.Load(), pin.bytes.used.Load())
+	}
+}

@@ -184,10 +184,12 @@ func (p *payload) ref() bool {
 	return true
 }
 
+// unrefGap is a test hook, run after the live count drops and before the budget slot is returned.
+var unrefGap func(p *payload)
+
+// unref drops a reference. The budget slot returns only after the live count has dropped, so the
+// budget never shows room while the reference it paid for still exists.
 func (p *payload) unref() {
-	if p.pin != nil {
-		p.pin.refs.used.Add(-1)
-	}
 	if p.refs.Add(-1) == 0 {
 		pinnedBytes.Add(-int64(len(p.buf)))
 		if p.pin != nil {
@@ -197,6 +199,12 @@ func (p *payload) unref() {
 		if p.onFree != nil {
 			p.onFree()
 		}
+	}
+	if p.pin != nil {
+		if unrefGap != nil {
+			unrefGap(p)
+		}
+		p.pin.refs.used.Add(-1)
 	}
 }
 

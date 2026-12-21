@@ -19,6 +19,7 @@ import (
 
 const (
 	localChannel    = 1
+	receiveSlots    = 32 // slots 0-31 hold inbound buffers, 32-63 hold outbound buffers
 	maxMessageBytes = 16 << 20
 	maxReadBytes    = 256 // largest metadata read the ABI event can carry
 	negotiationKey  = uint64(1) << 32
@@ -36,8 +37,6 @@ type cmdKind int
 
 const (
 	cmdSend cmdKind = iota
-	cmdCancel
-	cmdRelease
 	cmdClose
 	cmdNegotiationExpired
 	cmdAssemblyExpired
@@ -184,7 +183,9 @@ func (c *Conn) run() {
 			c.onCommand(cmd)
 		case r := <-c.readDone:
 			c.onRead(r)
+		case <-c.wake:
 		}
+		c.takeReleases()
 		c.pump()
 	}
 }
@@ -210,16 +211,6 @@ func (c *Conn) onCommand(cmd command) {
 	switch cmd.kind {
 	case cmdSend:
 		c.parked = append(c.parked, cmd.send)
-	case cmdCancel:
-		for i, r := range c.parked {
-			if r == cmd.send {
-				c.parked = append(c.parked[:i:i], c.parked[i+1:]...)
-				c.finishReq(r, r.ctx.Err())
-				break
-			}
-		}
-	case cmdRelease:
-		c.events = append(c.events, event{kind: abi.EventDeliveryReleased, op: cmd.op})
 	case cmdClose:
 		c.stop = true
 		c.beginClose(abi.CloseCanceled)
@@ -299,8 +290,34 @@ func (c *Conn) fatal(err error) {
 	c.beginClose(abi.CloseCanceled, err)
 }
 
+// takeReleases turns the releases that callers queued into core events.
+func (c *Conn) takeReleases() {
+	c.relMu.Lock()
+	ops := c.relOps
+	c.relOps = nil
+	c.relMu.Unlock()
+	for _, op := range ops {
+		c.events = append(c.events, event{kind: abi.EventDeliveryReleased, op: op})
+	}
+}
+
+// dropCanceled fails waiting sends whose context ended before the core accepted them.
+func (c *Conn) dropCanceled() {
+	kept := c.parked[:0]
+	for _, r := range c.parked {
+		if err := r.ctx.Err(); err != nil {
+			c.finishReq(r, err)
+			continue
+		}
+		kept = append(kept, r)
+	}
+	clear(c.parked[len(kept):])
+	c.parked = kept
+}
+
 func (c *Conn) pump() {
 	c.admitTried = false
+	c.dropCanceled()
 	for {
 		switch {
 		case c.closing && !c.readBusy && !c.closeSent:
@@ -525,7 +542,7 @@ func (c *Conn) kickRead() {
 		}
 		if cr.slot == noBuffer && cr.gen == 0 {
 			var ok bool
-			if cr.slot, cr.gen, ok = c.alloc(make([]byte, cr.capacity)); !ok {
+			if cr.slot, cr.gen, ok = c.alloc(0, receiveSlots, make([]byte, cr.capacity)); !ok {
 				c.fatal(errors.New("plecto: receive buffer slots exhausted"))
 				return
 			}
@@ -554,7 +571,7 @@ func (c *Conn) admit() bool {
 	}
 	if !r.assigned {
 		var ok bool
-		if r.slot, r.gen, ok = c.alloc(r.buf); !ok {
+		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.buf); !ok {
 			c.admitTried = true
 			return false
 		}
@@ -677,9 +694,10 @@ func (c *Conn) disarm(key uint64) bool {
 
 func bufferKey(slot, gen uint32) uint64 { return uint64(slot)<<32 | uint64(gen) }
 
-// alloc pins buf under a free slot and a fresh generation.
-func (c *Conn) alloc(buf []byte) (uint32, uint32, bool) {
-	for slot := range c.slotUsed {
+// alloc pins buf under a free slot in [lo, hi) and a fresh generation. Inbound and outbound
+// buffers use separate ranges, so neither direction can starve the other of slots.
+func (c *Conn) alloc(lo, hi int, buf []byte) (uint32, uint32, bool) {
+	for slot := lo; slot < hi; slot++ {
 		if c.slotUsed[slot] || c.slotGen[slot] == ^uint32(0) {
 			continue
 		}

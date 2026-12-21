@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -253,6 +254,16 @@ func TestSendCancelWhileOwnerBlockedInWrite(t *testing.T) {
 		t.Fatalf("canceled send took %v", d)
 	}
 
+	before := runtime.NumGoroutine()
+	for range 100 {
+		ctx, cancel := context.WithTimeout(testCtx(t), time.Millisecond)
+		errIs(t, a.Send(ctx, []byte("more")), context.DeadlineExceeded)
+		cancel()
+	}
+	if after := runtime.NumGoroutine(); after > before+5 {
+		t.Fatalf("goroutines grew from %d to %d while the owner was blocked", before, after)
+	}
+
 	// Close unblocks the write and fails the stuck send.
 	noErr(t, a.Close())
 	errIs(t, <-first, plecto.ErrClosed)
@@ -265,7 +276,7 @@ func TestConfigBounds(t *testing.T) {
 		"assembly negative":         {Channel: "c", AssemblyTimeout: -time.Second},
 		"negotiation over an hour":  {Channel: "c", NegotiationTimeout: 2 * time.Hour},
 		"max message above window":  {Channel: "c", WindowBytes: 10, MaxMessageBytes: 11},
-		"window messages too large": {Channel: "c", WindowMessages: 5000},
+		"window messages too large": {Channel: "c", WindowMessages: 33},
 	} {
 		c1, c2 := net.Pipe()
 		_, err := plecto.NewConn(testCtx(t), c1, cfg)
@@ -285,4 +296,63 @@ func TestNewConnNil(t *testing.T) {
 	if c, err := plecto.NewConn(testCtx(t), nil, plecto.Config{Channel: "c"}); err == nil || c != nil {
 		t.Fatalf("got (%v, %v), want a nil Conn and an error", c, err)
 	}
+}
+
+// The window must fit the 32 inbound slots, so the largest window works while outbound
+// buffers are in flight in both directions. Each side must keep receiving: a held message
+// stops reads on the stream, including the CREDIT frames queued behind it.
+func TestLargestWindowWithTrafficBothWays(t *testing.T) {
+	cfg := plecto.Config{Channel: "c", WindowMessages: 32}
+	a, b := pair(t, cfg, cfg)
+	const n = 64
+	errs := make(chan error, 4)
+	for _, c := range []*plecto.Conn{a, b} {
+		go func() {
+			for i := range n {
+				if err := c.Send(testCtx(t), bytes.Repeat([]byte{byte(i)}, 1000)); err != nil {
+					errs <- err
+					return
+				}
+			}
+			errs <- nil
+		}()
+		go func() {
+			for range n {
+				ctx, cancel := context.WithTimeout(testCtx(t), 5*time.Second)
+				d, err := c.Receive(ctx)
+				cancel()
+				if err != nil {
+					errs <- err
+					return
+				}
+				d.Release()
+			}
+			errs <- nil
+		}()
+	}
+	for range 4 {
+		noErr(t, <-errs)
+	}
+}
+
+// Canceled sends and releases must not leave goroutines behind, even when the owner is
+// blocked in a Write or a send waits for credit.
+func TestCancelDoesNotGrowGoroutines(t *testing.T) {
+	a, b := pair(t, plecto.Config{Channel: "c"}, plecto.Config{Channel: "c", WindowBytes: 10, WindowMessages: 1})
+	noErr(t, a.Send(testCtx(t), []byte("0123456789")))
+	held := receive(t, b)
+	before := runtime.NumGoroutine()
+	for range 200 { // each send is posted, waits for credit, and is canceled
+		ctx, cancel := context.WithTimeout(testCtx(t), time.Millisecond)
+		errIs(t, a.Send(ctx, []byte("late")), context.DeadlineExceeded)
+		cancel()
+	}
+	if after := runtime.NumGoroutine(); after > before+5 {
+		t.Fatalf("goroutines grew from %d to %d", before, after)
+	}
+	held.Release()
+	noErr(t, a.Send(testCtx(t), []byte("ok")))
+	d := receive(t, b)
+	wantBytes(t, []byte("ok"), d.Parts()[0])
+	d.Release()
 }

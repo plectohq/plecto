@@ -38,7 +38,8 @@ type Config struct {
 	Channel string
 	// WindowBytes is the payload bytes the peer may have outstanding. Default 1 MiB, at most 64 MiB.
 	WindowBytes uint32
-	// WindowMessages is the messages the peer may have outstanding. Default 8, at most 4096.
+	// WindowMessages is the messages the peer may have outstanding. Default 8, at most 32:
+	// the host pins every in-flight buffer in one of 32 receive slots.
 	WindowMessages uint32
 	// MaxMessageBytes is the largest message this side accepts. Default WindowBytes, at most 16 MiB.
 	MaxMessageBytes uint32
@@ -60,7 +61,10 @@ type Conn struct {
 	deliveries chan *Delivery
 	local      atomic.Bool // Close was called
 	closeOnce  sync.Once
-	err        error // why the transport closed
+	wake       chan struct{} // tells the owner that releases are waiting
+	relMu      sync.Mutex
+	relOps     []uint32 // delivery operations waiting for the owner to release them
+	err        error    // why the transport closed
 
 	owner // state touched only by the owner goroutine
 }
@@ -79,7 +83,7 @@ func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
 	c := &Conn{
 		cfg: cfg, nc: nc,
 		cmds: make(chan command), done: make(chan struct{}), closed: make(chan struct{}),
-		ready: make(chan struct{}), deliveries: make(chan *Delivery, cfg.WindowMessages),
+		ready: make(chan struct{}), wake: make(chan struct{}, 1), deliveries: make(chan *Delivery, cfg.WindowMessages),
 	}
 	if err := c.initOwner(); err != nil {
 		_ = nc.Close()
@@ -130,13 +134,13 @@ func (c *Conn) Send(ctx context.Context, parts ...[]byte) error {
 	case err := <-req.reply:
 		return err
 	case <-ctx.Done():
-		c.postAsync(command{kind: cmdCancel, send: req})
-		return ctx.Err()
+		return ctx.Err() // the owner drops a canceled request the next time it runs
 	}
 }
 
 // Receive returns the next delivered message. The message holds peer credit until the
-// caller calls Release. After the peer closes cleanly and queued messages are drained,
+// caller calls Release. The connection reads no further frames, CREDIT included, while a
+// delivery is unreleased, so callers must keep releasing. After the peer closes cleanly and queued messages are drained,
 // Receive returns io.EOF. After Close it returns ErrClosed.
 func (c *Conn) Receive(ctx context.Context) (*Delivery, error) {
 	select {
@@ -181,15 +185,6 @@ func (c *Conn) post(cmd command) bool {
 	}
 }
 
-// postAsync posts without waiting for a busy owner, which may be blocked in a Write.
-func (c *Conn) postAsync(cmd command) {
-	select {
-	case c.cmds <- cmd:
-	default:
-		go c.post(cmd)
-	}
-}
-
 func (c *Conn) sendErr() error {
 	if c.err == nil || errors.Is(c.err, io.EOF) {
 		return ErrClosed
@@ -212,7 +207,15 @@ func (d *Delivery) Parts() [][]byte { return d.parts }
 // Release returns the message's bytes and one message slot to the peer as credit. It is safe
 // to call more than once. The caller must not use Parts afterwards.
 func (d *Delivery) Release() {
-	d.once.Do(func() { d.c.postAsync(command{kind: cmdRelease, op: d.op}) })
+	d.once.Do(func() {
+		d.c.relMu.Lock()
+		d.c.relOps = append(d.c.relOps, d.op)
+		d.c.relMu.Unlock()
+		select {
+		case d.c.wake <- struct{}{}:
+		default: // a wake-up is already pending
+		}
+	})
 }
 
 func (cfg Config) withDefaults() (Config, error) {
@@ -234,7 +237,7 @@ func (cfg Config) withDefaults() (Config, error) {
 	switch {
 	case !validChannelName(cfg.Channel):
 		return cfg, errors.New("plecto: invalid channel name")
-	case cfg.WindowBytes > 64<<20 || cfg.WindowMessages > 4096:
+	case cfg.WindowBytes > 64<<20 || cfg.WindowMessages > receiveSlots:
 		return cfg, errors.New("plecto: receive window too large")
 	case cfg.MaxMessageBytes > min(cfg.WindowBytes, maxMessageBytes):
 		return cfg, errors.New("plecto: MaxMessageBytes exceeds the window or 16 MiB")

@@ -45,6 +45,20 @@ type Config struct {
 	WindowMessages uint32
 	// MaxMessageBytes is the largest message this side accepts. Default WindowBytes, at most 16 MiB.
 	MaxMessageBytes uint32
+	// SendBufferBytes bounds the bytes of outbound message copies the Conn holds at once, from the
+	// moment Send copies a message until the connection has finished with the copy. Senders wait,
+	// holding no copy, until their message fits. Default 8 MiB, at most 64 MiB.
+	SendBufferBytes uint32
+	// MaxSendMessageBytes is the largest message Send accepts; a larger one fails with
+	// ErrMessageTooLarge before any wait. Default 1 MiB, at most 16 MiB. The peer's own limit
+	// can be lower.
+	MaxSendMessageBytes uint32
+	// SendReserveBytes is the part of SendBufferBytes kept for the primary channel alone, so that
+	// other channels' blocked senders cannot stop it from sending one message. Default
+	// MaxSendMessageBytes, and at least that. The reserves of all channels must add up to at most
+	// SendBufferBytes, which limits how many channels a Conn can declare; raise SendBufferBytes
+	// or lower the reserves to add more.
+	SendReserveBytes uint32
 	// Channels declares further channels on the same connection. Names must differ from each
 	// other and from Channel. All channels share one budget: their WindowMessages must sum to
 	// at most 32. A channel that may be held for a long time should use a window of one message,
@@ -63,24 +77,27 @@ type ChannelConfig struct {
 	WindowBytes     uint32
 	WindowMessages  uint32
 	MaxMessageBytes uint32
+	// SendReserveBytes is this channel's share of Config.SendBufferBytes. See Config.SendReserveBytes.
+	SendReserveBytes uint32
 }
 
 // Conn is a Plecto connection that carries one or more channels. Its methods are safe for concurrent use.
 // Close must be called to stop its goroutines, including after the peer closes.
 type Conn struct {
-	cfg       Config
-	nc        net.Conn
-	cmds      chan command
-	done      chan struct{} // owner goroutine exited
-	closed    chan struct{} // transport settled; err is valid after this closes
-	ready     chan struct{} // negotiation finished
-	chans     []*Channel    // chans[0] is the primary channel; chans[i].id is i+1
-	local     atomic.Bool   // Close was called
-	closeOnce sync.Once
-	wake      chan struct{} // tells the owner that releases are waiting
-	relMu     sync.Mutex
-	relOps    []uint32 // delivery operations waiting for the owner to release them
-	err       error    // why the transport closed
+	cfg        Config
+	nc         net.Conn
+	cmds       chan command
+	done       chan struct{} // owner goroutine exited
+	closed     chan struct{} // transport settled; err is valid after this closes
+	ready      chan struct{} // negotiation finished
+	sendBudget *budget
+	chans      []*Channel  // chans[0] is the primary channel; chans[i].id is i+1
+	local      atomic.Bool // Close was called
+	closeOnce  sync.Once
+	wake       chan struct{} // tells the owner that releases are waiting
+	relMu      sync.Mutex
+	relOps     []uint32 // delivery operations waiting for the owner to release them
+	err        error    // why the transport closed
 
 	owner // state touched only by the owner goroutine
 }
@@ -101,10 +118,13 @@ func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
 		cmds: make(chan command), done: make(chan struct{}), closed: make(chan struct{}),
 		ready: make(chan struct{}), wake: make(chan struct{}, 1),
 	}
+	reserves := make([]uint64, len(specs))
 	for i, spec := range specs {
+		reserves[i] = uint64(spec.SendReserveBytes)
 		c.chans = append(c.chans, &Channel{c: c, cfg: spec, id: uint32(i + 1),
 			deliveries: make(chan *Delivery, spec.WindowMessages)})
 	}
+	c.sendBudget = newBudget(uint64(cfg.SendBufferBytes), reserves)
 	if err := c.initOwner(); err != nil {
 		_ = nc.Close()
 		return nil, err
@@ -162,28 +182,42 @@ func (c *Conn) Receive(ctx context.Context) (*Delivery, error) { return c.chans[
 // be retracted, so if ctx ends afterwards Send still returns ctx's error and the message is
 // still written.
 func (ch *Channel) Send(ctx context.Context, parts ...[]byte) error {
-	req, err := newSendReq(ctx, parts)
+	c := ch.c
+	total, err := sendSize(parts, c.cfg.MaxSendMessageBytes)
 	if err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
-	case <-ch.c.closed:
-		return ch.c.sendErr()
+	case <-c.closed:
+		return c.sendErr()
 	default:
 	}
+	// Wait for budget before copying, so a blocked caller holds no copy.
+	if err := c.sendBudget.acquire(ctx, c.closed, int(ch.id-1), total); err != nil {
+		if errors.Is(err, ErrClosed) {
+			return c.sendErr()
+		}
+		return err
+	}
+	req := newSendReq(ctx, parts, total, int(ch.id-1))
 	// The owner can be blocked in a Write, so neither the post nor the wait may ignore ctx.
 	select {
-	case ch.c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
-	case <-ch.c.done:
-		return ch.c.sendErr()
+	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
+	case <-c.done:
+		c.sendBudget.release(req.chIdx, req.n) // the owner never saw the request
+		return c.sendErr()
 	case <-ctx.Done():
+		c.sendBudget.release(req.chIdx, req.n)
 		return ctx.Err()
 	}
 	select {
 	case err := <-req.reply:
 		return err
 	case <-ctx.Done():
-		ch.c.signal() // wake an idle owner so it drops the canceled request
+		c.signal() // wake an idle owner so it drops the canceled request
 		return ctx.Err()
 	}
 }
@@ -285,10 +319,23 @@ func (cfg Config) withDefaults() (Config, []ChannelConfig, error) {
 		cfg.AssemblyTimeout > time.Hour {
 		return cfg, nil, errors.New("plecto: invalid timeout")
 	}
-	all := append([]ChannelConfig{{cfg.Channel, cfg.WindowBytes, cfg.WindowMessages, cfg.MaxMessageBytes}},
-		cfg.Channels...)
+	if cfg.SendBufferBytes == 0 {
+		cfg.SendBufferBytes = 8 << 20
+	}
+	if cfg.MaxSendMessageBytes == 0 {
+		cfg.MaxSendMessageBytes = 1 << 20
+	}
+	if cfg.SendBufferBytes > 64<<20 || cfg.MaxSendMessageBytes > maxMessageBytes {
+		return cfg, nil, errors.New("plecto: send limits too large")
+	}
+	primary := ChannelConfig{cfg.Channel, cfg.WindowBytes, cfg.WindowMessages, cfg.MaxMessageBytes, cfg.SendReserveBytes}
+	all := append([]ChannelConfig{primary}, cfg.Channels...)
+	reserved := uint64(0)
 	slots := uint32(0)
 	for i, spec := range all {
+		if spec.SendReserveBytes == 0 {
+			spec.SendReserveBytes = cfg.MaxSendMessageBytes
+		}
 		spec, err := spec.withDefaults()
 		if err != nil {
 			return cfg, nil, err
@@ -298,8 +345,15 @@ func (cfg Config) withDefaults() (Config, []ChannelConfig, error) {
 				return cfg, nil, errors.New("plecto: duplicate channel name")
 			}
 		}
+		if spec.SendReserveBytes < cfg.MaxSendMessageBytes {
+			return cfg, nil, errors.New("plecto: SendReserveBytes is below MaxSendMessageBytes")
+		}
+		reserved += uint64(spec.SendReserveBytes)
 		all[i] = spec
 		slots += spec.WindowMessages
+	}
+	if reserved > uint64(cfg.SendBufferBytes) {
+		return cfg, nil, errors.New("plecto: channel send reserves exceed SendBufferBytes")
 	}
 	if slots > receiveSlots {
 		return cfg, nil, errors.New("plecto: channel windows exceed the 32 inbound message slots")

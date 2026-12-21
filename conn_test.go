@@ -361,7 +361,7 @@ func TestCancelDoesNotGrowGoroutines(t *testing.T) {
 // idle and no other event follows.
 func TestCanceledParkedSendIsDropped(t *testing.T) {
 	const size = 8 << 20
-	a, b := pair(t, plecto.Config{Channel: "c"},
+	a, b := pair(t, plecto.Config{Channel: "c", MaxSendMessageBytes: size, SendBufferBytes: 2 * size},
 		plecto.Config{Channel: "c", WindowBytes: 16 << 20, MaxMessageBytes: size, WindowMessages: 1})
 	noErr(t, a.Send(testCtx(t), []byte("x")))
 	held := receive(t, b) // the only message slot is in use, so the next send waits for credit
@@ -509,4 +509,146 @@ func receive2(t *testing.T, ch *plecto.Channel) *plecto.Delivery {
 	d, err := ch.Receive(ctx)
 	noErr(t, err)
 	return d
+}
+
+// budgetPair connects a controller and a worker with a 4 MiB send budget, 1 MiB messages and
+// 1 MiB reserves, so the preview channel can hold at most its reserve plus the 2 MiB pool.
+func budgetPair(t *testing.T) (ctrl, worker *plecto.Conn) {
+	t.Helper()
+	const mib = 1 << 20
+	return pair(t,
+		plecto.Config{Channel: "control", SendBufferBytes: 4 * mib,
+			Channels: []plecto.ChannelConfig{{Name: "preview", WindowBytes: mib, WindowMessages: 1}}},
+		plecto.Config{Channel: "control", Channels: []plecto.ChannelConfig{{Name: "preview", WindowBytes: mib, WindowMessages: 1}}})
+}
+
+func heapInUse() uint64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+func TestSendBudgetBoundsBlockedSenders(t *testing.T) {
+	const mib, senders = 1 << 20, 64
+	ctrl, worker := budgetPair(t)
+	preview, control := ctrl.Channel("preview"), ctrl.Channel("control")
+	tail := bytes.Repeat([]byte("p"), mib-4) // shared by all callers, so only budget copies add heap
+
+	noErr(t, preview.Send(testCtx(t), []byte{255, 0, 0, 0}, tail))
+	held := receive2(t, worker.Channel("preview")) // the preview now has no credit
+
+	before := heapInUse()
+	ctx, cancel := context.WithCancel(testCtx(t))
+	defer cancel()
+	results := make(chan error, senders)
+	for i := range senders {
+		go func() { results <- preview.Send(ctx, []byte{byte(i), 0, 0, 0}, tail) }()
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	// Only the preview's 1 MiB reserve plus the 2 MiB pool can be copied, not 64 MiB.
+	if grown := heapInUse() - before; grown > 5*mib {
+		t.Fatalf("blocked senders hold %d MiB of copies", grown/mib)
+	}
+	// A message over the limit is refused at once, whatever the budget state.
+	errIs(t, preview.Send(ctx, bytes.Repeat([]byte("y"), mib+1)), plecto.ErrMessageTooLarge)
+	// Control still sends a full-size message: its reserve is untouched.
+	start := time.Now()
+	got := make(chan *plecto.Delivery, 1)
+	go func() { got <- receive2(t, worker.Channel("control")) }()
+	noErr(t, control.Send(ctx, []byte{1, 0, 0, 0}, tail))
+	d := <-got
+	if len(d.Parts()) != 2 || len(d.Parts()[1]) != mib-4 {
+		t.Fatalf("control message arrived damaged: %d parts", len(d.Parts()))
+	}
+	d.Release()
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("control send took %v while the preview was saturated", elapsed)
+	}
+
+	// Releasing the held message lets the waiting senders go, each message arriving once.
+	held.Release()
+	seen := make(map[byte]bool)
+	for range senders {
+		d := receive2(t, worker.Channel("preview"))
+		if len(d.Parts()[1]) != mib-4 {
+			t.Fatalf("preview payload has %d bytes", len(d.Parts()[1]))
+		}
+		if id := d.Parts()[0][0]; seen[id] {
+			t.Fatalf("sender %d delivered twice", id)
+		} else {
+			seen[id] = true
+		}
+		d.Release()
+	}
+	for range senders {
+		noErr(t, <-results)
+	}
+}
+
+func TestSendBudgetCancelFreesShare(t *testing.T) {
+	const mib = 1 << 20
+	ctrl, worker := budgetPair(t)
+	preview := ctrl.Channel("preview")
+	tail := bytes.Repeat([]byte("p"), mib-4)
+	noErr(t, preview.Send(testCtx(t), []byte{0, 0, 0, 0}, tail))
+	held := receive2(t, worker.Channel("preview"))
+
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithCancel(testCtx(t))
+	results := make(chan error, 32)
+	for range 32 {
+		go func() { results <- preview.Send(ctx, []byte{9, 0, 0, 0}, tail) }()
+	}
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	for range 32 {
+		errIs(t, <-results, context.Canceled)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if after := runtime.NumGoroutine(); after > before+5 {
+		t.Fatalf("goroutines grew from %d to %d", before, after)
+	}
+
+	// The canceled senders gave back every byte: a full 3 MiB of preview copies fit again,
+	// and after the release only these new messages arrive.
+	held.Release()
+	for i := range 3 {
+		noErr(t, preview.Send(testCtx(t), []byte{byte(i + 1), 0, 0, 0}, tail))
+		d := receive2(t, worker.Channel("preview"))
+		if d.Parts()[0][0] != byte(i+1) {
+			t.Fatalf("got a canceled sender's message: %v", d.Parts()[0])
+		}
+		d.Release()
+	}
+}
+
+func TestSendBudgetConfigLimits(t *testing.T) {
+	const mib = 1 << 20
+	chans := func(n int) []plecto.ChannelConfig {
+		out := make([]plecto.ChannelConfig, n)
+		for i := range out {
+			out[i] = plecto.ChannelConfig{Name: string(rune('b' + i)), WindowMessages: 1}
+		}
+		return out
+	}
+	for name, cfg := range map[string]plecto.Config{
+		"nine channels need 9 MiB of reserve": {Channel: "a", WindowMessages: 1, Channels: chans(8)},
+		"reserves above the budget":           {Channel: "a", SendBufferBytes: mib, Channels: chans(1)},
+		"reserve below one message":           {Channel: "a", SendReserveBytes: mib - 1},
+		"message limit above 16 MiB":          {Channel: "a", MaxSendMessageBytes: 16*mib + 1},
+		"budget above 64 MiB":                 {Channel: "a", SendBufferBytes: 64*mib + 1},
+	} {
+		c1, c2 := net.Pipe()
+		if _, err := plecto.NewConn(testCtx(t), c1, cfg); err == nil {
+			t.Fatalf("%s: want an error", name)
+		}
+		c2.Close()
+	}
+	// Eight channels with the default reserve exactly fill the default 8 MiB budget.
+	cfg := plecto.Config{Channel: "a", WindowMessages: 1, Channels: chans(7)}
+	x, y := pair(t, cfg, cfg)
+	noErr(t, x.Channel("h").Send(testCtx(t), []byte("ok")))
+	receive2(t, y.Channel("h")).Release()
 }

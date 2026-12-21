@@ -58,28 +58,37 @@ type sendReq struct {
 	slot     uint32
 	gen      uint32
 	assigned bool
+	charged  bool // budget bytes are held for this request
+	n        uint64
+	chIdx    int
 }
 
-func newSendReq(ctx context.Context, parts [][]byte) (*sendReq, error) {
+// sendSize checks a message's shape and size against the connection's single-message limit.
+func sendSize(parts [][]byte, limit uint32) (uint64, error) {
 	if len(parts) < 1 || len(parts) > 64 {
-		return nil, errors.New("plecto: a message needs 1 to 64 parts")
+		return 0, errors.New("plecto: a message needs 1 to 64 parts")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	total := 0
+	total := uint64(0)
 	for _, p := range parts {
-		total += len(p)
-		if total > maxMessageBytes {
-			return nil, ErrMessageTooLarge
+		total += uint64(len(p))
+		if total > uint64(limit) {
+			return 0, ErrMessageTooLarge
 		}
 	}
-	r := &sendReq{ctx: ctx, buf: make([]byte, 0, total), lengths: make([]uint32, len(parts)), reply: make(chan error, 1)}
+	return total, nil
+}
+
+// newSendReq copies parts. The caller has already taken total bytes from the budget.
+func newSendReq(ctx context.Context, parts [][]byte, total uint64, chIdx int) *sendReq {
+	r := &sendReq{
+		ctx: ctx, buf: make([]byte, 0, total), lengths: make([]uint32, len(parts)),
+		reply: make(chan error, 1), charged: true, n: total, chIdx: chIdx,
+	}
 	for i, p := range parts {
 		r.buf = append(r.buf, p...)
 		r.lengths[i] = uint32(len(p))
 	}
-	return r, nil
+	return r
 }
 
 type event struct {
@@ -119,6 +128,7 @@ type owner struct {
 	reqs      chan []byte
 	readDone  chan readResult
 	buffers   map[uint64][]byte
+	owners    map[uint64]*sendReq // outbound copies, by buffer handle, whose bytes are charged to the budget
 	slotUsed  [abi.MaxConnections]bool
 	slotGen   [abi.MaxConnections]uint32
 	inflight  map[uint32]*sendReq
@@ -175,7 +185,7 @@ func (c *Conn) initOwner() error {
 	}
 	c.owner = owner{
 		core: core, started: time.Now(), reqs: make(chan []byte, 1), readDone: make(chan readResult, 1),
-		buffers: make(map[uint64][]byte), inflight: make(map[uint32]*sendReq),
+		buffers: make(map[uint64][]byte), owners: make(map[uint64]*sendReq), inflight: make(map[uint32]*sendReq),
 		results: make(map[uint32]sendResult), timers: make(map[uint64]*time.Timer),
 	}
 	return nil
@@ -219,6 +229,10 @@ func (c *Conn) readLoop() {
 func (c *Conn) onCommand(cmd command) {
 	switch cmd.kind {
 	case cmdSend:
+		if c.settled { // the connection ended while the send was in transit
+			c.finishReq(cmd.send, c.sendErrFor(c.err))
+			return
+		}
 		cmd.ch.parked = append(cmd.ch.parked, cmd.send)
 	case cmdClose:
 		c.stop = true
@@ -559,7 +573,7 @@ func (c *Conn) kickRead() {
 		}
 		if cr.slot == noBuffer && cr.gen == 0 {
 			var ok bool
-			if cr.slot, cr.gen, ok = c.alloc(0, receiveSlots, make([]byte, cr.capacity)); !ok {
+			if cr.slot, cr.gen, ok = c.alloc(0, receiveSlots, make([]byte, cr.capacity), nil); !ok {
 				c.fatal(errors.New("plecto: receive buffer slots exhausted"))
 				return
 			}
@@ -605,7 +619,7 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	}
 	if !r.assigned {
 		var ok bool
-		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.buf); !ok {
+		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.buf, r); !ok {
 			ch.tried = true
 			return false
 		}
@@ -650,10 +664,19 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	return true
 }
 
+// uncharge returns a request's bytes to the send budget, once.
+func (c *Conn) uncharge(r *sendReq) {
+	if r.charged {
+		r.charged = false
+		c.sendBudget.release(r.chIdx, r.n)
+	}
+}
+
 func (c *Conn) finishReq(r *sendReq, err error) {
 	if r.assigned {
 		c.freeBuffer(r.slot, r.gen)
 	}
+	c.uncharge(r)
 	select {
 	case r.reply <- err:
 	default:
@@ -732,7 +755,7 @@ func bufferKey(slot, gen uint32) uint64 { return uint64(slot)<<32 | uint64(gen) 
 
 // alloc pins buf under a free slot in [lo, hi) and a fresh generation. Inbound and outbound
 // buffers use separate ranges, so neither direction can starve the other of slots.
-func (c *Conn) alloc(lo, hi int, buf []byte) (uint32, uint32, bool) {
+func (c *Conn) alloc(lo, hi int, buf []byte, owner *sendReq) (uint32, uint32, bool) {
 	for slot := lo; slot < hi; slot++ {
 		if c.slotUsed[slot] || c.slotGen[slot] == ^uint32(0) {
 			continue
@@ -740,6 +763,9 @@ func (c *Conn) alloc(lo, hi int, buf []byte) (uint32, uint32, bool) {
 		c.slotUsed[slot] = true
 		c.slotGen[slot]++
 		c.buffers[bufferKey(uint32(slot), c.slotGen[slot])] = buf
+		if owner != nil {
+			c.owners[bufferKey(uint32(slot), c.slotGen[slot])] = owner
+		}
 		return uint32(slot), c.slotGen[slot], true
 	}
 	return 0, 0, false
@@ -750,6 +776,10 @@ func (c *Conn) freeBuffer(slot, gen uint32) {
 	if _, ok := c.buffers[bufferKey(slot, gen)]; ok && slot < uint32(len(c.slotUsed)) {
 		delete(c.buffers, bufferKey(slot, gen))
 		c.slotUsed[slot] = false
+		if r, ok := c.owners[bufferKey(slot, gen)]; ok { // the copy is gone, so its bytes are free
+			delete(c.owners, bufferKey(slot, gen))
+			c.uncharge(r)
+		}
 	}
 }
 

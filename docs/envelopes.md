@@ -33,6 +33,8 @@ Workers talk to the hub on the channel `control`. The hub publishes on the chann
 | hub to worker | `events` | `[topic, body]` | An event for a topic the worker joined. |
 
 - Subscribing twice or unsubscribing from a topic the worker never joined is not an error.
+- If the hub cannot send an acknowledgment within its wait, it closes the connection, so a worker never stays
+  subscribed without knowing it.
 - Membership belongs to the connection. When the connection ends, so does its membership, and a new connection
   starts with no topics.
 - A worker may send the next request only after it has read the answer to the last one.

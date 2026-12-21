@@ -20,7 +20,9 @@ type fixture struct {
 }
 
 // newFixture attaches n workers over real TCP.
-func newFixture(t *testing.T, n int) *fixture {
+func newFixture(t *testing.T, n int) *fixture { return newFixtureAck(t, n, 2*time.Second) }
+
+func newFixtureAck(t *testing.T, n int, ackWait time.Duration) *fixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
@@ -29,7 +31,7 @@ func newFixture(t *testing.T, n int) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	hub, err := newHub(ctx)
+	hub, err := newHub(ctx, ackWait)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +188,7 @@ func (f *fixture) waitMembers(t *testing.T, n int) {
 // Once the hub has stopped serving, Publish says so instead of reporting success.
 func TestPublishFailsAfterTheHubStops(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
-	hub, err := newHub(ctx)
+	hub, err := newHub(ctx, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +253,50 @@ func TestDrainReportsAnEndedContext(t *testing.T) {
 	if events, err := drain(f.ctx, f.clients[0]); err != nil || len(events) != 0 {
 		t.Fatalf("an idle drain returned %q and error %v, want nothing and no error", events, err)
 	}
+}
+
+// drain releases every event it receives, even when it then returns the parent's cancellation. The parent here is
+// canceled by Err alone, so the receive itself still succeeds, and the next event must be admitted afterwards.
+type errCtx struct{ context.Context }
+
+func (errCtx) Err() error { return context.Canceled }
+
+func TestDrainReleasesTheEventItReceivedBeforeCanceling(t *testing.T) {
+	f := newFixture(t, 1)
+	f.subscribe(t, 0, "news")
+	if left, err := f.hub.Publish(f.ctx, "news", []byte("1")); err != nil || len(left) > 0 {
+		t.Fatalf("first publish: %d unreached, %v", len(left), err)
+	}
+	if _, err := drain(errCtx{f.ctx}, f.clients[0]); !errors.Is(err, context.Canceled) {
+		t.Fatalf("drain error %v, want the cancellation", err)
+	}
+	short, cancel := context.WithTimeout(f.ctx, 2*time.Second)
+	defer cancel()
+	if left, err := f.hub.Publish(short, "news", []byte("2")); err != nil || len(left) > 0 {
+		t.Fatalf("the window is still held: %d unreached, %v", len(left), err)
+	}
+}
+
+// A worker that never reads its acknowledgments is closed once one cannot be sent, and leaves its topics.
+func TestUnreadAcknowledgmentsCloseThePeer(t *testing.T) {
+	f := newFixtureAck(t, 1, 50*time.Millisecond)
+	ctl := f.clients[0].conn.Channel("control")
+	for range 12 { // the control window holds 8 unread answers
+		// This worker reads nothing, so once the hub closes it the worker cannot see that and a send can wait
+		// for credit that never comes. Each send is therefore bounded.
+		sctx, cancel := context.WithTimeout(f.ctx, 300*time.Millisecond)
+		err := ctl.Send(sctx, []byte("sub"), []byte("news"))
+		cancel()
+		if err != nil {
+			break
+		}
+	}
+	select {
+	case <-f.peers[0].Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hub kept a peer that cannot take its acknowledgments")
+	}
+	f.waitMembers(t, 0)
 }
 
 // An event whose subscribers were fixed before an unsubscribe was acknowledged still arrives afterwards, as the

@@ -33,16 +33,18 @@ type Hub struct {
 	mu      sync.Mutex
 	subs    map[string]map[uint64]bool
 	watched map[uint64]bool // peers whose loss is being waited for
-	stopped chan struct{}   // closed when serve ends; err says why
+	ackWait time.Duration
+	stopped chan struct{} // closed when serve ends; err says why
 	err     error
 }
 
-func newHub(ctx context.Context) (*Hub, error) {
+// newHub starts a hub. A peer that cannot take an acknowledgment within ackWait is closed.
+func newHub(ctx context.Context, ackWait time.Duration) (*Hub, error) {
 	node, err := plecto.NewNode(config())
 	if err != nil {
 		return nil, err
 	}
-	h := &Hub{node: node, subs: map[string]map[uint64]bool{}, watched: map[uint64]bool{}, stopped: make(chan struct{})}
+	h := &Hub{node: node, subs: map[string]map[uint64]bool{}, watched: map[uint64]bool{}, ackWait: ackWait, stopped: make(chan struct{})}
 	go h.serve(ctx)
 	return h, nil
 }
@@ -81,9 +83,12 @@ func (h *Hub) serve(ctx context.Context) {
 			reply = []string{"ok", topic}
 		}
 		d.Release()
-		// A peer that cannot take its ack must not stall the hub. Its request then fails on its own side.
-		ack, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, _ = send(ack, ctl, []*plecto.Peer{p}, []byte(reply[0]), []byte(reply[1]))
+		// A peer that cannot take its ack must not stall the hub, and must not be left half subscribed with no
+		// way to know it: the hub closes it, which also ends its membership.
+		ack, cancel := context.WithTimeout(ctx, h.ackWait)
+		if left, err := send(ack, ctl, []*plecto.Peer{p}, []byte(reply[0]), []byte(reply[1])); err != nil || len(left) > 0 {
+			_ = p.Close()
+		}
 		cancel()
 	}
 }
@@ -177,6 +182,9 @@ func drain(ctx context.Context, w *client) ([]string, error) {
 		idle, stop := context.WithTimeout(ctx, 200*time.Millisecond)
 		topic, body, d, err := w.next(idle)
 		stop()
+		if err == nil {
+			d.Release() // the strings are copies; release before any return below
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err // the parent's deadline looks like an idle timeout from here
 		}
@@ -186,7 +194,6 @@ func drain(ctx context.Context, w *client) ([]string, error) {
 			return nil, err
 		}
 		events = append(events, topic+": "+body)
-		d.Release()
 	}
 }
 
@@ -213,7 +220,7 @@ func run(ctx context.Context) (map[string][]string, error) {
 		return nil, err
 	}
 	defer ln.Close()
-	hub, err := newHub(ctx)
+	hub, err := newHub(ctx, 2*time.Second)
 	if err != nil {
 		return nil, err
 	}

@@ -13,8 +13,10 @@ const nodeQueue = 4
 // maxNodeInboundBytes caps the receive payload a Node reserves across all its peers, counting
 // peers that are still negotiating. A peer reserves the sum of its channels' WindowBytes, which
 // bounds everything it can hold: messages being assembled, queued in the Node and handed out but
-// not released. Not counted: per-message metadata (at most 32 messages per peer), 8 MiB of send
-// buffer per peer (SendBufferBytes) and goroutine stacks, which MaxPeers bounds.
+// not released. This limit covers inbound payload only and is not a total-memory bound. Not
+// counted: per-message metadata (at most 32 messages per peer), goroutine stacks, and outbound
+// copies, which follow each peer's configured SendBufferBytes (default 8 MiB, at most 64 MiB, so up
+// to MaxPeers times that). MaxPeers bounds the number of peers.
 var maxNodeInboundBytes uint64 = 256 << 20
 
 // ErrTooManyPeers reports that Attach would exceed MaxPeers or the Node's inbound byte limit.

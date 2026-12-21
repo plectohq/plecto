@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/plectohq/plecto/internal/abi"
@@ -52,8 +53,7 @@ type command struct {
 
 type sendReq struct {
 	ctx      context.Context
-	buf      []byte
-	lengths  []uint32
+	pl       *payload // shared with the requests for the other recipients of the same message
 	reply    chan error
 	op       uint32
 	slot     uint32
@@ -85,17 +85,68 @@ func sendSize(parts [][]byte, limit uint32) (uint64, error) {
 	return total, nil
 }
 
-// newSendReq copies parts. The caller has already taken total plus sendOverhead bytes from the budget.
-func newSendReq(ctx context.Context, parts [][]byte, total uint64, chIdx int) *sendReq {
-	r := &sendReq{
-		ctx: ctx, buf: make([]byte, 0, total), lengths: make([]uint32, len(parts)),
-		reply: make(chan error, 1), charged: true, n: total + sendOverhead, chIdx: chIdx,
+// pinnedBytes counts the bytes of payload copies that are still referenced, once per copy however
+// many recipients share it. Per-peer send budgets count the same bytes once per recipient.
+var pinnedBytes atomic.Int64
+
+// payload is one immutable copy of a message. Nothing writes buf or lengths after newPayload, so
+// the requests for several recipients (each with its own Conn and owner goroutine) share it.
+// refs counts the holders: one per send request until that request's budget returns, plus the
+// caller's own while it is still handing the message out. The last unref frees the copy, once.
+type payload struct {
+	buf     []byte
+	lengths []uint32
+	refs    atomic.Int32
+	onFree  func() // test hook
+}
+
+// payloadSrc builds a message's payload the first time a recipient needs it, so a refusal before
+// that copies nothing. It holds a reference until release.
+type payloadSrc struct {
+	parts  [][]byte
+	total  uint64
+	pl     *payload
+	onFree func()
+}
+
+func (s *payloadSrc) get() *payload {
+	if s.pl == nil {
+		p := &payload{buf: make([]byte, 0, s.total), lengths: make([]uint32, len(s.parts)), onFree: s.onFree}
+		for i, part := range s.parts {
+			p.buf = append(p.buf, part...)
+			p.lengths[i] = uint32(len(part))
+		}
+		pinnedBytes.Add(int64(len(p.buf)))
+		p.refs.Store(1)
+		s.pl = p
 	}
-	for i, p := range parts {
-		r.buf = append(r.buf, p...)
-		r.lengths[i] = uint32(len(p))
+	return s.pl
+}
+
+func (s *payloadSrc) release() {
+	if s.pl != nil {
+		s.pl.unref()
 	}
-	return r
+}
+
+func (p *payload) unref() {
+	if p.refs.Add(-1) == 0 {
+		pinnedBytes.Add(-int64(len(p.buf)))
+		p.buf, p.lengths = nil, nil
+		if p.onFree != nil {
+			p.onFree()
+		}
+	}
+}
+
+// newSendReq takes a reference on pl. The caller has already taken len(pl.buf) plus sendOverhead
+// bytes from the budget; the reference returns with them (see uncharge).
+func newSendReq(ctx context.Context, pl *payload, chIdx int) *sendReq {
+	pl.refs.Add(1)
+	return &sendReq{
+		ctx: ctx, pl: pl, reply: make(chan error, 1), charged: true,
+		n: uint64(len(pl.buf)) + sendOverhead, chIdx: chIdx,
+	}
 }
 
 type event struct {
@@ -630,7 +681,7 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	}
 	if !r.assigned {
 		var ok bool
-		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.buf, r); !ok {
+		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.pl.buf, r); !ok {
 			if r.admitted != nil {
 				return c.refuseTry(ch, r, errWouldBlock)
 			}
@@ -641,13 +692,13 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	}
 	c.nextOp++
 	r.op = c.nextOp
-	meta := make([]byte, abi.EventSubmitSendPartLength0+len(r.lengths)*4)
+	meta := make([]byte, abi.EventSubmitSendPartLength0+len(r.pl.lengths)*4)
 	le := binary.LittleEndian
 	le.PutUint32(meta[abi.EventSubmitSendBufferSlot:], r.slot)
 	le.PutUint32(meta[abi.EventSubmitSendBufferGeneration:], r.gen)
-	le.PutUint32(meta[abi.EventSubmitSendPayloadBytes:], uint32(len(r.buf)))
-	le.PutUint32(meta[abi.EventSubmitSendPartCount:], uint32(len(r.lengths)))
-	for i, n := range r.lengths {
+	le.PutUint32(meta[abi.EventSubmitSendPayloadBytes:], uint32(len(r.pl.buf)))
+	le.PutUint32(meta[abi.EventSubmitSendPartCount:], uint32(len(r.pl.lengths)))
+	for i, n := range r.pl.lengths {
 		le.PutUint32(meta[abi.EventSubmitSendPartLength0+i*4:], n)
 	}
 	c.step(event{kind: abi.EventSubmitSend, op: r.op, channel: ch.id, meta: meta})
@@ -689,6 +740,7 @@ func (c *Conn) uncharge(r *sendReq) {
 	if r.charged {
 		r.charged = false
 		c.sendBudget.release(r.chIdx, r.n)
+		r.pl.unref()
 	}
 }
 

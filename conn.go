@@ -220,15 +220,17 @@ func (ch *Channel) Send(ctx context.Context, parts ...[]byte) error {
 		}
 		return err
 	}
-	req := newSendReq(ctx, parts, total, int(ch.id-1))
+	src := &payloadSrc{parts: parts, total: total}
+	defer src.release()
+	req := newSendReq(ctx, src.get(), int(ch.id-1))
 	// The owner can be blocked in a Write, so neither the post nor the wait may ignore ctx.
 	select {
 	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
 	case <-c.done:
-		c.sendBudget.release(req.chIdx, req.n) // the owner never saw the request
+		c.uncharge(req) // the owner never saw the request
 		return c.sendErr()
 	case <-ctx.Done():
-		c.sendBudget.release(req.chIdx, req.n)
+		c.uncharge(req)
 		return ctx.Err()
 	}
 	select {
@@ -291,14 +293,21 @@ func (s SendStatus) String() string {
 // MaxSendMessageBytes plus the per-send overhead for the duration of the call, and none when the
 // budget itself is full.
 func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, error) {
-	c := ch.c
-	total, err := sendSize(parts, c.cfg.MaxSendMessageBytes)
+	total, err := sendSize(parts, ch.c.cfg.MaxSendMessageBytes)
 	if errors.Is(err, ErrMessageTooLarge) {
 		return SendTooLarge, nil
 	}
 	if err != nil {
 		return 0, err
 	}
+	src := &payloadSrc{parts: parts, total: total}
+	defer src.release()
+	return ch.trySend(ctx, src)
+}
+
+// trySend is TrySend for a message whose payload src may share with other recipients' requests.
+func (ch *Channel) trySend(ctx context.Context, src *payloadSrc) (SendStatus, error) {
+	c := ch.c
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -307,19 +316,19 @@ func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, er
 		return SendUnavailable, nil
 	default:
 	}
-	if !c.sendBudget.tryAcquire(int(ch.id-1), total+sendOverhead) {
+	if !c.sendBudget.tryAcquire(int(ch.id-1), src.total+sendOverhead) {
 		return SendWouldBlock, nil
 	}
-	req := newSendReq(ctx, parts, total, int(ch.id-1))
+	req := newSendReq(ctx, src.get(), int(ch.id-1))
 	req.admitted = make(chan struct{})
 	if st := c.refusal(); st == SendUnavailable {
-		c.sendBudget.release(req.chIdx, req.n)
+		c.uncharge(req)
 		return st, nil
 	}
 	select {
 	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
 	default: // the owner is busy or blocked in a write, or it has just exited: refuse, give the copy back
-		c.sendBudget.release(req.chIdx, req.n)
+		c.uncharge(req)
 		return c.refusal(), nil // the connection may have ended since the check above
 	}
 	// The owner decides before it does any I/O, so this wait is short and always ends.

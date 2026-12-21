@@ -54,8 +54,10 @@ type Config struct {
 	// can be lower.
 	MaxSendMessageBytes uint32
 	// SendReserveBytes is the part of SendBufferBytes kept for the primary channel alone, so that
-	// other channels' blocked senders cannot stop it from sending one message. Default
-	// MaxSendMessageBytes, and at least that. The reserves of all channels must add up to at most
+	// other channels' blocked senders cannot stop it from sending one message. Every message is
+	// charged its size plus 1 KiB for its bookkeeping, so empty messages count too and the number
+	// of waiting sends stays bounded. The default is MaxSendMessageBytes plus 1 KiB, which is also
+	// the minimum. The reserves of all channels must add up to at most
 	// SendBufferBytes, which limits how many channels a Conn can declare; raise SendBufferBytes
 	// or lower the reserves to add more.
 	SendReserveBytes uint32
@@ -195,8 +197,8 @@ func (ch *Channel) Send(ctx context.Context, parts ...[]byte) error {
 		return c.sendErr()
 	default:
 	}
-	// Wait for budget before copying, so a blocked caller holds no copy.
-	if err := c.sendBudget.acquire(ctx, c.closed, int(ch.id-1), total); err != nil {
+	// Wait for budget before allocating anything, so a blocked caller holds no request or copy.
+	if err := c.sendBudget.acquire(ctx, c.closed, int(ch.id-1), total+sendOverhead); err != nil {
 		if errors.Is(err, ErrClosed) {
 			return c.sendErr()
 		}
@@ -334,7 +336,7 @@ func (cfg Config) withDefaults() (Config, []ChannelConfig, error) {
 	slots := uint32(0)
 	for i, spec := range all {
 		if spec.SendReserveBytes == 0 {
-			spec.SendReserveBytes = cfg.MaxSendMessageBytes
+			spec.SendReserveBytes = cfg.MaxSendMessageBytes + sendOverhead
 		}
 		spec, err := spec.withDefaults()
 		if err != nil {
@@ -345,8 +347,8 @@ func (cfg Config) withDefaults() (Config, []ChannelConfig, error) {
 				return cfg, nil, errors.New("plecto: duplicate channel name")
 			}
 		}
-		if spec.SendReserveBytes < cfg.MaxSendMessageBytes {
-			return cfg, nil, errors.New("plecto: SendReserveBytes is below MaxSendMessageBytes")
+		if spec.SendReserveBytes < cfg.MaxSendMessageBytes+sendOverhead {
+			return cfg, nil, errors.New("plecto: SendReserveBytes is below MaxSendMessageBytes plus 1 KiB")
 		}
 		reserved += uint64(spec.SendReserveBytes)
 		all[i] = spec

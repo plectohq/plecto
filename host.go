@@ -20,7 +20,8 @@ import (
 const (
 	receiveSlots    = 32 // slots 0-31 hold inbound buffers, 32-63 hold outbound buffers
 	maxMessageBytes = 16 << 20
-	maxReadBytes    = 256 // largest metadata read the ABI event can carry
+	sendOverhead    = 1 << 10 // bytes charged per send for its request and part table, on top of its payload
+	maxReadBytes    = 256     // largest metadata read the ABI event can carry
 	negotiationKey  = uint64(1) << 32
 	noBuffer        = ^uint32(0)
 
@@ -78,11 +79,11 @@ func sendSize(parts [][]byte, limit uint32) (uint64, error) {
 	return total, nil
 }
 
-// newSendReq copies parts. The caller has already taken total bytes from the budget.
+// newSendReq copies parts. The caller has already taken total plus sendOverhead bytes from the budget.
 func newSendReq(ctx context.Context, parts [][]byte, total uint64, chIdx int) *sendReq {
 	r := &sendReq{
 		ctx: ctx, buf: make([]byte, 0, total), lengths: make([]uint32, len(parts)),
-		reply: make(chan error, 1), charged: true, n: total, chIdx: chIdx,
+		reply: make(chan error, 1), charged: true, n: total + sendOverhead, chIdx: chIdx,
 	}
 	for i, p := range parts {
 		r.buf = append(r.buf, p...)

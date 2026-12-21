@@ -59,6 +59,13 @@ func (b *budget) tryTake(ch int, n uint64) bool {
 	return true
 }
 
+// tryAcquire takes n bytes for ch only if that needs no waiting and no earlier caller waits.
+func (b *budget) tryAcquire(ch int, n uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.nwait[ch] == 0 && b.tryTake(ch, n)
+}
+
 // acquire waits until n bytes are available for ch, ctx ends, or done closes. Waiters of one
 // channel are served in order; a waiter that does not fit does not hold up other channels.
 // When maxSendWaiters callers already wait on ch it returns ErrOverloaded without allocating.

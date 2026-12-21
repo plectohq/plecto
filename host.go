@@ -59,10 +59,16 @@ type sendReq struct {
 	slot     uint32
 	gen      uint32
 	assigned bool
-	charged  bool // budget bytes are held for this request
+	charged  bool          // budget bytes are held for this request
+	admitted chan struct{} // TrySend only: closed when the core accepts the request
 	n        uint64
 	chIdx    int
 }
+
+var (
+	errWouldBlock = errors.New("plecto: no room right now")
+	errNoChannel  = errors.New("plecto: peer did not declare this channel")
+)
 
 // sendSize checks a message's shape and size against the connection's single-message limit.
 func sendSize(parts [][]byte, limit uint32) (uint64, error) {
@@ -232,6 +238,10 @@ func (c *Conn) onCommand(cmd command) {
 	case cmdSend:
 		if c.settled { // the connection ended while the send was in transit
 			c.finishReq(cmd.send, c.sendErrFor(c.err))
+			return
+		}
+		if r := cmd.send; r.admitted != nil {
+			c.tryAdmit(cmd.ch, r)
 			return
 		}
 		cmd.ch.parked = append(cmd.ch.parked, cmd.send)
@@ -471,10 +481,10 @@ func (c *Conn) dispatch(a action) {
 			return
 		}
 		if le.Uint32(a.meta[abi.ActionSendLocalDoneResult:]) == 1 {
-			r.reply <- nil
+			r.respond(nil)
 			return
 		}
-		r.reply <- c.sendErrFor(c.closeErr(abi.CloseCanceled))
+		r.respond(c.sendErrFor(c.closeErr(abi.CloseCanceled)))
 	case abi.ActionAbortStream:
 		c.beginClose(abi.CloseCanceled)
 	case abi.ActionAttachRefused:
@@ -621,6 +631,9 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	if !r.assigned {
 		var ok bool
 		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.buf, r); !ok {
+			if r.admitted != nil {
+				return c.refuseTry(ch, r, errWouldBlock)
+			}
 			ch.tried = true
 			return false
 		}
@@ -646,10 +659,16 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	if res.accepted == 1 {
 		ch.parked = ch.parked[1:]
 		c.inflight[r.op] = r
+		if r.admitted != nil {
+			close(r.admitted)
+		}
 		return true
 	}
 	switch res.reason {
 	case reasonNotReady, reasonBusy, reasonCredit:
+		if r.admitted != nil {
+			return c.refuseTry(ch, r, errWouldBlock)
+		}
 		ch.tried = true // wait for credit or queue room, then retry
 		return false
 	case reasonMsgLimit, reasonFrame:
@@ -657,7 +676,7 @@ func (c *Conn) admitHead(ch *Channel) bool {
 		c.finishReq(r, ErrMessageTooLarge)
 	case reasonUnmatched:
 		ch.parked = ch.parked[1:]
-		c.finishReq(r, errors.New("plecto: peer did not declare this channel"))
+		c.finishReq(r, errNoChannel)
 	default:
 		ch.parked = ch.parked[1:]
 		c.finishReq(r, fmt.Errorf("plecto: send rejected (reason %d)", res.reason))
@@ -673,11 +692,40 @@ func (c *Conn) uncharge(r *sendReq) {
 	}
 }
 
+// tryAdmit decides a TrySend on the spot. The core step does no I/O (frames only join c.writes),
+// so this never waits on the network. Every path answers r before it returns.
+func (c *Conn) tryAdmit(ch *Channel, r *sendReq) {
+	switch {
+	case c.closing:
+		c.finishReq(r, ErrClosed)
+	case len(ch.parked) > 0: // a TrySend must not jump the queue
+		c.finishReq(r, errWouldBlock)
+	default:
+		ch.parked = append(ch.parked, r)
+		if !c.admitHead(ch) { // the core ended or the stream is closing
+			ch.parked = nil
+			c.finishReq(r, ErrClosed)
+		}
+	}
+}
+
+// refuseTry ends a TrySend whose admission failed for now; it never waits.
+func (c *Conn) refuseTry(ch *Channel, r *sendReq, err error) bool {
+	ch.parked = ch.parked[1:]
+	c.finishReq(r, err)
+	return true
+}
+
 func (c *Conn) finishReq(r *sendReq, err error) {
 	if r.assigned {
 		c.freeBuffer(r.slot, r.gen)
 	}
 	c.uncharge(r)
+	r.respond(err)
+}
+
+// respond reports the request's outcome to its caller without ever blocking the owner.
+func (r *sendReq) respond(err error) {
 	select {
 	case r.reply <- err:
 	default:

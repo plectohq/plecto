@@ -733,25 +733,3 @@ func TestNodeTrySendCancelAfterFirstAcceptKeepsFullVector(t *testing.T) {
 	}
 	_ = p1
 }
-
-// The context ends after the first peer's connection has received the request but before it admits it.
-func TestNodeTrySendCancelAfterHandoffBeforeAdmission(t *testing.T) {
-	n, ln := newNodeAndListener(t)
-	p0, w0 := attachWorker(t, n, ln)
-	p1, _ := attachWorker(t, n, ln)
-	// Err calls that stay nil: the pre-loop check and the peer's own check; the owner's check is canceled.
-	ctx := &stepCtx{Context: testCtx(t), nils: 2}
-	got, err := n.Channel("control").TrySend(ctx, []*plecto.Peer{p0, p1}, []byte("never"))
-	errIs(t, err, context.Canceled)
-	if ctx.calls.Load() < 3 {
-		t.Fatalf("the owner never checked the context (%d calls): the handoff was not reached", ctx.calls.Load())
-	}
-	if len(got) != 2 || got[0] != plecto.SendCanceled || got[1] != plecto.SendCanceled {
-		t.Fatalf("statuses %v, want canceled for both", got)
-	}
-	rctx, cancel := context.WithTimeout(testCtx(t), 200*time.Millisecond)
-	defer cancel()
-	if _, err := w0.Channel("control").Receive(rctx); err == nil {
-		t.Fatal("a canceled recipient received the message")
-	}
-}

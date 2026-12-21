@@ -746,3 +746,179 @@ func TestWaitingSendsFinishAfterRelease(t *testing.T) {
 		noErr(t, <-results)
 	}
 }
+
+func tryPair(t *testing.T) (ctrl, worker *plecto.Conn) {
+	t.Helper()
+	chans := []plecto.ChannelConfig{{Name: "preview", WindowBytes: 1 << 20, WindowMessages: 1}}
+	small := []plecto.ChannelConfig{{Name: "preview", WindowBytes: 1 << 20, WindowMessages: 1, MaxMessageBytes: 4096}}
+	return pair(t,
+		plecto.Config{Channel: "control", MaxSendMessageBytes: 1 << 20, Channels: chans},
+		plecto.Config{Channel: "control", Channels: small})
+}
+
+func wantStatus(t *testing.T, got plecto.SendStatus, err error, want plecto.SendStatus) {
+	t.Helper()
+	noErr(t, err)
+	if got != want {
+		t.Fatalf("status %v, want %v", got, want)
+	}
+}
+
+func TestTrySendWouldBlockWhilePreviewHeld(t *testing.T) {
+	ctrl, worker := tryPair(t)
+	preview, control := ctrl.Channel("preview"), ctrl.Channel("control")
+	st, err := preview.TrySend(testCtx(t), []byte("first"))
+	wantStatus(t, st, err, plecto.SendAccepted)
+	held := receive2(t, worker.Channel("preview")) // held: the peer grants no further credit
+
+	// The first message's credit may still be in flight, so poll until the refusal is stable.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		start := time.Now()
+		st, err = preview.TrySend(testCtx(t), []byte("second"))
+		noErr(t, err)
+		if st == plecto.SendWouldBlock {
+			if d := time.Since(start); d > time.Second {
+				t.Fatalf("WouldBlock took %v", d)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status %v, want WouldBlock", st)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Control is independent and still delivers.
+	got := make(chan *plecto.Delivery, 1)
+	go func() { got <- receive2(t, worker.Channel("control")) }()
+	st, err = control.TrySend(testCtx(t), []byte("ctl"))
+	wantStatus(t, st, err, plecto.SendAccepted)
+	d := <-got
+	if !bytes.Equal(d.Parts()[0], []byte("ctl")) {
+		t.Fatalf("control got %q", d.Parts()[0])
+	}
+	d.Release()
+
+	// The refused message was not queued: after the release only a new message arrives.
+	held.Release()
+	for {
+		st, err = preview.TrySend(testCtx(t), []byte("third"))
+		noErr(t, err)
+		if st == plecto.SendAccepted {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	d = receive2(t, worker.Channel("preview"))
+	if !bytes.Equal(d.Parts()[0], []byte("third")) {
+		t.Fatalf("got %q, want third", d.Parts()[0])
+	}
+	d.Release()
+}
+
+func TestTrySendBoundaries(t *testing.T) {
+	ctrl, _ := tryPair(t)
+	preview := ctrl.Channel("preview")
+	ctx := testCtx(t)
+
+	st, err := preview.TrySend(ctx, bytes.Repeat([]byte("x"), 5000)) // peer limit is 4096
+	wantStatus(t, st, err, plecto.SendTooLarge)
+	st, err = preview.TrySend(ctx, bytes.Repeat([]byte("x"), 1<<20+1)) // local limit
+	wantStatus(t, st, err, plecto.SendTooLarge)
+	if _, err := preview.TrySend(ctx); err == nil {
+		t.Fatal("no parts accepted")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := preview.TrySend(canceled, []byte("x")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+
+	// A peer without the channel.
+	solo, _ := pair(t, plecto.Config{Channel: "control", Channels: []plecto.ChannelConfig{{Name: "extra", WindowMessages: 1}}},
+		plecto.Config{Channel: "control"})
+	st, err = solo.Channel("extra").TrySend(ctx, []byte("x"))
+	wantStatus(t, st, err, plecto.SendNoChannel)
+
+	// A closed connection.
+	noErr(t, ctrl.Close())
+	st, err = preview.TrySend(ctx, []byte("x"))
+	wantStatus(t, st, err, plecto.SendUnavailable)
+}
+
+func TestTrySendDoesNotJumpWaitingSend(t *testing.T) {
+	ctrl, worker := smallBudgetPair(t)
+	preview := ctrl.Channel("preview")
+	noErr(t, preview.Send(testCtx(t), []byte("held")))
+	held := receive2(t, worker.Channel("preview"))
+	time.Sleep(200 * time.Millisecond)
+
+	ctx, cancel := context.WithCancel(testCtx(t))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- preview.Send(ctx, []byte("queued")) }() // parked: no credit
+	time.Sleep(200 * time.Millisecond)
+	st, err := preview.TrySend(testCtx(t), []byte("late"))
+	wantStatus(t, st, err, plecto.SendWouldBlock)
+
+	// With the budget used up by blocked sends, TrySend refuses too.
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = preview.Send(ctx, []byte("w")) }()
+	}
+	time.Sleep(200 * time.Millisecond)
+	st, err = preview.TrySend(testCtx(t), []byte("late"))
+	wantStatus(t, st, err, plecto.SendWouldBlock)
+
+	cancel()
+	wg.Wait()
+	errIs(t, <-done, context.Canceled)
+	held.Release()
+	time.Sleep(200 * time.Millisecond)
+	st, err = preview.TrySend(testCtx(t), []byte("after"))
+	wantStatus(t, st, err, plecto.SendAccepted)
+	d := receive2(t, worker.Channel("preview"))
+	if !bytes.Equal(d.Parts()[0], []byte("after")) {
+		t.Fatalf("got %q, want after", d.Parts()[0])
+	}
+	d.Release()
+}
+
+func TestConcurrentTrySendsLeaveNothingParked(t *testing.T) {
+	ctrl, worker := tryPair(t)
+	preview := ctrl.Channel("preview")
+	noErr(t, preview.Send(testCtx(t), []byte("held")))
+	held := receive2(t, worker.Channel("preview"))
+	time.Sleep(200 * time.Millisecond)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	counts := map[plecto.SendStatus]int{}
+	for range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st, err := preview.TrySend(testCtx(t), []byte("x"))
+			mu.Lock()
+			counts[st]++
+			mu.Unlock()
+			if err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if counts[plecto.SendWouldBlock] != 200 {
+		t.Fatalf("statuses %v, want all WouldBlock", counts)
+	}
+	held.Release()
+	time.Sleep(200 * time.Millisecond)
+	st, err := preview.TrySend(testCtx(t), []byte("next"))
+	wantStatus(t, st, err, plecto.SendAccepted) // nothing parked ahead of it
+	d := receive2(t, worker.Channel("preview"))
+	if !bytes.Equal(d.Parts()[0], []byte("next")) {
+		t.Fatalf("got %q, want next", d.Parts()[0])
+	}
+	d.Release()
+}

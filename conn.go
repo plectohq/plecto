@@ -174,6 +174,11 @@ func (c *Conn) Send(ctx context.Context, parts ...[]byte) error {
 	return c.chans[0].Send(ctx, parts...)
 }
 
+// TrySend sends on the primary channel without waiting. See Channel.TrySend.
+func (c *Conn) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, error) {
+	return c.chans[0].TrySend(ctx, parts...)
+}
+
 // Receive receives on the primary channel. See Channel.Receive.
 func (c *Conn) Receive(ctx context.Context) (*Delivery, error) { return c.chans[0].Receive(ctx) }
 
@@ -230,6 +235,111 @@ func (ch *Channel) Send(ctx context.Context, parts ...[]byte) error {
 		c.signal() // wake an idle owner so it drops the canceled request
 		return ctx.Err()
 	}
+}
+
+// SendStatus is the outcome of a TrySend.
+type SendStatus int
+
+const (
+	// SendAccepted: the connection took a copy and will write it. Ownership of the message passes to
+	// the connection at that point; the caller's slices are free in every case, because TrySend copies.
+	// Accepted says nothing about remote delivery, and the message cannot be retracted.
+	SendAccepted SendStatus = iota + 1
+	// SendWouldBlock: nothing was queued because the channel has no room right now. The peer has
+	// granted no credit, the outbound queue is full, the send budget is used up, or earlier sends
+	// are already waiting on the channel (a TrySend never jumps the queue). Retrying later can succeed.
+	SendWouldBlock
+	// SendTooLarge: the message exceeds MaxSendMessageBytes or a limit the peer declared. Retrying
+	// the same message will not succeed.
+	SendTooLarge
+	// SendNoChannel: the peer did not declare this channel.
+	SendNoChannel
+	// SendUnavailable: the connection is closed or closing.
+	SendUnavailable
+)
+
+func (s SendStatus) String() string {
+	switch s {
+	case SendAccepted:
+		return "accepted"
+	case SendWouldBlock:
+		return "would block"
+	case SendTooLarge:
+		return "too large"
+	case SendNoChannel:
+		return "no channel"
+	case SendUnavailable:
+		return "unavailable"
+	}
+	return "unknown"
+}
+
+// TrySend makes one nonblocking admission pass: it does not wait for peer credit, queue room or
+// send budget. It does wait, bounded by ctx, for the connection's owner goroutine to take the
+// call, which can be delayed while the owner writes to a slow peer. The status says what
+// happened to the message; see the SendStatus values. The error is non-nil only when parts is
+// not 1 to 64 parts, or ctx ended before the answer arrived. In the second case the message may
+// still have been accepted. Like Send, TrySend copies parts and the message counts against the
+// send budget until the connection is done with the copy.
+func (ch *Channel) TrySend(ctx context.Context, parts ...[]byte) (SendStatus, error) {
+	c := ch.c
+	total, err := sendSize(parts, c.cfg.MaxSendMessageBytes)
+	if errors.Is(err, ErrMessageTooLarge) {
+		return SendTooLarge, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	select {
+	case <-c.closed:
+		return SendUnavailable, nil
+	default:
+	}
+	if !c.sendBudget.tryAcquire(int(ch.id-1), total+sendOverhead) {
+		return SendWouldBlock, nil
+	}
+	req := newSendReq(ctx, parts, total, int(ch.id-1))
+	req.admitted = make(chan struct{})
+	select {
+	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
+	case <-c.done:
+		c.sendBudget.release(req.chIdx, req.n) // the owner never saw the request
+		return SendUnavailable, nil
+	case <-ctx.Done():
+		c.sendBudget.release(req.chIdx, req.n)
+		return 0, ctx.Err()
+	}
+	select {
+	case <-req.admitted:
+		return SendAccepted, nil
+	case err := <-req.reply:
+		select {
+		case <-req.admitted: // accepted, and then the connection failed
+			return SendAccepted, nil
+		default:
+		}
+		return tryStatus(err)
+	case <-ctx.Done():
+		c.signal()
+		return 0, ctx.Err()
+	}
+}
+
+func tryStatus(err error) (SendStatus, error) {
+	switch {
+	case errors.Is(err, errWouldBlock):
+		return SendWouldBlock, nil
+	case errors.Is(err, ErrMessageTooLarge):
+		return SendTooLarge, nil
+	case errors.Is(err, errNoChannel):
+		return SendNoChannel, nil
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return 0, err
+	}
+	return SendUnavailable, nil
 }
 
 // Receive returns the next delivered message. The message holds peer credit until the

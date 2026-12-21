@@ -4,8 +4,9 @@
 // controller still gets that worker's answers to small control commands, retries the preview only for the
 // peer that was refused, and matches replies that arrive out of order by an id the application chose.
 //
-// Plecto does not open or authenticate connections. This program does both: it listens, calls authorize on
-// each accepted connection, and only then hands the connection to Node.Attach.
+// Plecto does not open connections or decide who may attach. This program opens them: it listens, applies its
+// own authorization policy (authorize, a loopback-address check that does not authenticate identity) to each
+// accepted connection, and only then hands the connection to Node.Attach.
 package main
 
 import (

@@ -5,11 +5,22 @@ project=$(realpath -e -- "${1:?source repository required}")
 scratch=$(realpath -e -- "${2:?scratch directory required}")
 
 python3 -B "$project/abi/generate.py" --out "$scratch"
-cc -std=c11 -Wall -Wextra -Werror -pedantic -I "$scratch/core" \
-  "$project/core/reference.c" "$project/abi/testdata/replay.c" -o "$scratch/native-replay"
+# The same replay runs against a plain build and one with AddressSanitizer and UndefinedBehaviorSanitizer.
+# Any report aborts the run, so a memory error or undefined behavior in the core fails the replay.
+for variant in plain sanitized; do
+  flags=""
+  if [ "$variant" = sanitized ]; then
+    flags="-g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
+  fi
+  # shellcheck disable=SC2086
+  cc -std=c11 -Wall -Wextra -Werror -pedantic $flags -I "$scratch/core" \
+    "$project/core/reference.c" "$project/abi/testdata/replay.c" -o "$scratch/native-replay-$variant"
+done
 cp "$project/go.mod" "$scratch/go.mod"
 mkdir -p "$scratch/internal/wire" "$scratch/internal/buffer"
 cp "$project/internal/wire/frame.go" "$scratch/internal/wire/frame.go"
 cp "$project/internal/buffer/ledger.go" "$scratch/internal/buffer/ledger.go"
 cp "$project/abi/testdata/replay.go" "$scratch/replay.go"
-go -C "$scratch" run replay.go "$scratch/native-replay"
+for variant in plain sanitized; do
+  go -C "$scratch" run replay.go "$scratch/native-replay-$variant"
+done

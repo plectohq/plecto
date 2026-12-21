@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"sync"
 )
 
@@ -325,6 +326,41 @@ func (c *NodeChannel) TrySend(ctx context.Context, to []*Peer, parts ...[]byte) 
 		out = append(out, st)
 	}
 	return out, nil
+}
+
+// Writable returns a function that waits until a send to some peer in to may have become possible,
+// without polling. Readiness is advisory: when the function returns nil, call TrySend again, which
+// may still refuse. It returns nil at once if a peer in to is already lost, so the retry reports
+// SendUnavailable, ctx.Err() if the context ends first, and nil at once for an empty to. Call
+// Writable before the TrySend whose WouldBlock you want to wait out; a change after that call is
+// never missed, and the function may be called again. The wait uses one select over at most
+// 2*MaxPeers channels and no goroutines, and a Conn keeps one notification channel however many
+// callers wait. Peers are validated as in TrySend (ErrForeignPeer, ErrTooManyPeers).
+func (c *NodeChannel) Writable(to []*Peer) (func(ctx context.Context) error, error) {
+	if len(to) > c.n.maxPeers {
+		return nil, ErrTooManyPeers
+	}
+	cases := make([]reflect.SelectCase, 1, 1+2*len(to))
+	for _, p := range to {
+		if p == nil || p.n != c.n || p.conn == nil {
+			return nil, ErrForeignPeer
+		}
+		cases = append(cases, recvCase(p.conn.readiness()), recvCase(p.conn.closed))
+	}
+	return func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil || len(to) == 0 {
+			return err
+		}
+		cs := append([]reflect.SelectCase{recvCase(ctx.Done())}, cases[1:]...)
+		if i, _, _ := reflect.Select(cs); i == 0 {
+			return ctx.Err()
+		}
+		return nil
+	}, nil
+}
+
+func recvCase[T any](ch <-chan T) reflect.SelectCase {
+	return reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)}
 }
 
 // Close closes every peer, ends all Receive calls with ErrClosed and releases queued messages.

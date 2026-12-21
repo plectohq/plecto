@@ -650,3 +650,57 @@ func TestNodeTrySendCancelAfterAcceptKeepsCopyUntilRelease(t *testing.T) {
 	}
 	nodeBudgetsZero(t, p0, p1)
 }
+
+// A peer whose owner is stuck in a write refuses with WouldBlock; the waiter wakes once the write ends, and one
+// Conn keeps a single notification channel however many waiters there are.
+func TestNodeWritableWakesWhenBlockedWriteEnds(t *testing.T) {
+	cfg := Config{Channel: "control"}
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	p, w, bc := attachBlockable(t, ctx, n, ln, cfg)
+	ch := n.Channel("control")
+	close(bc.block) // the owner blocks in the write of the first message
+	if st, err := ch.TrySend(ctx, []*Peer{p}, []byte("a")); err != nil || st[0] != SendAccepted {
+		t.Fatalf("first send: %v %v", st, err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	first := p.conn.readiness()
+	for range 100 {
+		if p.conn.readiness() != first {
+			t.Fatal("readiness made a notification channel per call")
+		}
+	}
+	wait, err := ch.Writable([]*Peer{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := ch.TrySend(ctx, []*Peer{p}, []byte("b")); err != nil || st[0] != SendWouldBlock {
+		t.Fatalf("send while the owner is blocked: %v %v", st, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- wait(ctx) }()
+	select {
+	case <-done:
+		t.Fatal("the waiter returned while the owner was still blocked")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(bc.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	d, err := w.Receive(ctx)
+	if err != nil || !bytes.Equal(d.Parts()[0], []byte("a")) {
+		t.Fatalf("worker: %v", err)
+	}
+	d.Release()
+}

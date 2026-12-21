@@ -271,7 +271,8 @@ type owner struct {
 	settled   bool
 	dead      bool
 	stop      bool
-	rr        int // channel the next admission pass starts with
+	rr        int  // channel the next admission pass starts with
+	moved     bool // something that can change admission happened since the last readiness notice
 	closeCode uint32
 	cause     error
 }
@@ -333,6 +334,7 @@ func (c *Conn) run() {
 		case r := <-c.readDone:
 			c.onRead(r)
 		case <-c.wake:
+			c.moved = true
 		}
 		c.takeReleases()
 		c.pump()
@@ -464,6 +466,7 @@ func (c *Conn) dropCanceled() {
 		kept := ch.parked[:0]
 		for _, r := range ch.parked {
 			if err := r.ctx.Err(); err != nil {
+				c.moved = true // its place in the queue and its budget are free again
 				c.finishReq(r, err)
 				continue
 			}
@@ -491,6 +494,7 @@ func (c *Conn) pump() {
 		case len(c.events) > 0:
 			ev := c.events[0]
 			c.events = c.events[1:]
+			c.moved = true
 			c.step(ev)
 		case len(c.writes) > 0:
 			a := c.writes[0]
@@ -498,6 +502,10 @@ func (c *Conn) pump() {
 			c.doWrite(a)
 		case c.admit():
 		default:
+			if c.moved {
+				c.moved = false
+				c.notifyReady()
+			}
 			c.kickRead()
 			if c.closing && !c.readBusy && !c.closeSent {
 				continue // kickRead hit a fatal error

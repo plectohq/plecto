@@ -279,7 +279,7 @@ func (c *NodeChannel) Receive(ctx context.Context) (*Delivery, error) {
 // longer than the Node's MaxPeers, and an error for a message that is not 1 to 64 parts or a
 // context that has ended; an empty to succeeds and sends nothing. If the context ends part way,
 // TrySend returns the error with a full vector: earlier peers keep their outcomes and the rest
-// are SendNotAttempted. A message over the send limit
+// are SendCanceled, as is the peer being handled if its connection had not yet admitted the message. A message over the send limit
 // gets SendTooLarge for every peer. The message is copied once, on the first peer that has room,
 // and every accepting peer holds a reference to that one immutable copy until its own send
 // completes, so memory is one copy, while each peer's send budget is charged the full size.
@@ -315,9 +315,9 @@ func (c *NodeChannel) TrySend(ctx context.Context, to []*Peer, parts ...[]byte) 
 		st := SendTooLarge
 		if !tooLarge {
 			if st, err = p.conn.Channel(c.name).trySend(ctx, src); err != nil {
-				// The context ended part way: earlier peers keep their outcomes, the rest were not tried.
+				// The context ended part way: earlier peers keep their outcomes; this peer and the rest queued nothing.
 				for range uniq[i:] {
-					out = append(out, SendNotAttempted)
+					out = append(out, SendCanceled)
 				}
 				return out, err
 			}

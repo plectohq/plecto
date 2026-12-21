@@ -261,9 +261,10 @@ const (
 	SendNoChannel
 	// SendUnavailable: the connection is closed or closing.
 	SendUnavailable
-	// SendNotAttempted: NodeChannel.TrySend ended before it reached this peer, because its context
-	// ended. Nothing was queued for it.
-	SendNotAttempted
+	// SendCanceled: the context ended before this peer admitted the message, either before
+	// NodeChannel.TrySend reached the peer or while the peer's connection was deciding. Nothing was
+	// queued for it, and an Accepted outcome for another peer is unaffected.
+	SendCanceled
 )
 
 func (s SendStatus) String() string {
@@ -278,8 +279,8 @@ func (s SendStatus) String() string {
 		return "no channel"
 	case SendUnavailable:
 		return "unavailable"
-	case SendNotAttempted:
-		return "not attempted"
+	case SendCanceled:
+		return "canceled"
 	}
 	return "unknown"
 }

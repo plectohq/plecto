@@ -704,3 +704,121 @@ func TestNodeWritableWakesWhenBlockedWriteEnds(t *testing.T) {
 	}
 	d.Release()
 }
+
+// A TrySend refused only because the owner was busy, with no core event after the owner is free, must still
+// wake the waiter: the refusal itself signals the owner.
+func TestNodeWritableWakesAfterBusyRefusalWithoutEvents(t *testing.T) {
+	cfg := Config{Channel: "control"}
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	p, _, _ := attachBlockable(t, ctx, n, ln, cfg)
+	time.Sleep(100 * time.Millisecond) // let negotiation traffic finish
+	entered, release := make(chan struct{}), make(chan struct{})
+	p.conn.onCmd = func() {
+		p.conn.onCmd = nil
+		close(entered)
+		<-release // the owner is busy, and this command produces no core event
+	}
+	if !p.conn.post(command{kind: cmdAssemblyExpired, op: 999}) { // an operation nobody armed: no core event
+		t.Fatal("the owner did not take the command")
+	}
+	<-entered
+	ch := n.Channel("control")
+	wait, err := ch.Writable([]*Peer{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := ch.TrySend(ctx, []*Peer{p}, []byte("x")); err != nil || st[0] != SendWouldBlock {
+		t.Fatalf("send to a busy owner: %v %v", st, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- wait(ctx) }()
+	select {
+	case <-done:
+		t.Fatal("the waiter returned while the owner was still busy")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiter was never woken after the owner became free")
+	}
+	if st, err := ch.TrySend(ctx, []*Peer{p}, []byte("x")); err != nil || st[0] != SendAccepted {
+		t.Fatalf("retry: %v %v", st, err)
+	}
+}
+
+// A refusal caused by the Node's shared copy limit is waited out too: peers whose own connections see no change wake
+// when other peers' sends finish and free room.
+func TestNodeWritableWakesWhenSharedPinRoomFrees(t *testing.T) {
+	old := maxNodePinnedBytes
+	maxNodePinnedBytes = 5 << 19 // two 1 MiB copies fit, a third does not
+	defer func() { maxNodePinnedBytes = old }()
+	n, peers, bcs, _ := blockedNode(t, 6)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ch := n.Channel("control")
+	mib := bytes.Repeat([]byte("x"), 1<<20)
+	for i := 0; i < 4; i += 2 {
+		if st, err := ch.TrySend(ctx, peers[i:i+2], mib); err != nil || st[0] != SendAccepted || st[1] != SendAccepted {
+			t.Fatalf("send %d: %v %v", i/2, st, err)
+		}
+	}
+	idle := peers[4:6]
+	wait, err := ch.Writable(idle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := ch.TrySend(ctx, idle, mib); err != nil || st[0] != SendWouldBlock || st[1] != SendWouldBlock {
+		t.Fatalf("over the shared limit: %v %v", st, err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- wait(ctx) }()
+	select {
+	case <-done:
+		t.Fatal("the waiter returned while the shared copies were still pinned")
+	case <-time.After(200 * time.Millisecond):
+	}
+	for _, bc := range bcs[:4] {
+		close(bc.release) // the other peers finish their writes and free their copies
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second): // the idle peers' own timers fire after 10 s, so this is the shared notice
+		t.Fatal("the waiter was not woken when shared room freed")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for { // the retry covers only the refused peers
+		st, err := ch.TrySend(ctx, idle, mib)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st[0] == SendAccepted && st[1] == SendAccepted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("still refused after the room freed: %v", st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, bc := range bcs[4:] {
+		close(bc.release)
+	}
+}

@@ -817,7 +817,7 @@ func TestNodeWritableWakesStalledPeerRetry(t *testing.T) {
 	d.Release()
 }
 
-// A change between taking the waiter and waiting is not lost, and a waiter can be reused.
+// A change between taking the waiter and waiting is not lost.
 func TestNodeWritableDoesNotMissAnEarlierChange(t *testing.T) {
 	n, ln := newNodeAndListener(t)
 	p, w := attachWorker(t, n, ln)
@@ -842,7 +842,52 @@ func TestNodeWritableDoesNotMissAnEarlierChange(t *testing.T) {
 	short, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	noErr(t, wait(short))
-	noErr(t, wait(short)) // the same waiter can be used again
+}
+
+// After a wait returns, the next wait blocks until a distinct later change, and a change between
+// the two calls is kept.
+func TestNodeWritableRearmsAfterEachWait(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p, w := attachWorker(t, n, ln)
+	ctl := n.Channel("control")
+	ctx := testCtx(t)
+	wait, err := ctl.Writable([]*plecto.Peer{p})
+	noErr(t, err)
+	event := func() { // a control message makes the peer's connection process events
+		st, err := ctl.TrySend(ctx, []*plecto.Peer{p}, []byte("e"))
+		noErr(t, err)
+		if st[0] != plecto.SendAccepted {
+			t.Fatalf("control: %v", st)
+		}
+		receive2(t, w.Channel("control")).Release()
+	}
+	quiet := func() { // wait until nothing more arrives on its own
+		for {
+			c, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			err := wait(c)
+			cancel()
+			if err != nil {
+				return
+			}
+		}
+	}
+	event()
+	noErr(t, wait(ctx)) // the first change wakes it
+	quiet()
+	done := make(chan error, 1)
+	go func() { done <- wait(ctx) }()
+	if !waitedOut(done, 300*time.Millisecond) {
+		t.Fatal("the second wait returned with no new change")
+	}
+	event() // a distinct later change
+	noErr(t, <-done)
+
+	quiet()
+	event()
+	time.Sleep(100 * time.Millisecond) // the change lands between the calls
+	short, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	noErr(t, wait(short))
 }
 
 func TestNodeWritableLossCancelAndValidation(t *testing.T) {

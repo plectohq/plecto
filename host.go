@@ -105,7 +105,18 @@ type payload struct {
 // pinBudget caps the physical bytes of payload copies that a group of recipients (a Node) keeps
 // alive, however many recipients share each copy. It limits admission: take fails rather than waits.
 type pinBudget struct {
-	bytes, refs gauge // payload bytes (with fixed overhead), and outstanding references to copies
+	bytes, refs gauge       // payload bytes (with fixed overhead), and outstanding references to copies
+	starved     atomic.Bool // a recipient was refused for lack of room since the last notice
+	rdy         notifier    // fires when a finished send frees room after such a refusal
+}
+
+// try takes n from g, and records a refusal so the next freed room is announced.
+func (b *pinBudget) try(g *gauge, n int64) bool {
+	if g.take(n) {
+		return true
+	}
+	b.starved.Store(true)
+	return false
 }
 
 // gauge is a counter with a hard limit. take never exceeds the limit, even under concurrent calls.
@@ -148,10 +159,10 @@ func (s *payloadSrc) get() *payload {
 		var charged int64
 		if s.pin != nil {
 			charged = int64(s.total) + payloadOverhead
-			if !s.pin.bytes.take(charged) {
+			if !s.pin.try(&s.pin.bytes, charged) {
 				return nil
 			}
-			if !s.pin.refs.take(1) { // the caller's own reference
+			if !s.pin.try(&s.pin.refs, 1) { // the caller's own reference
 				s.pin.bytes.used.Add(-charged)
 				return nil
 			}
@@ -177,7 +188,7 @@ func (s *payloadSrc) release() {
 
 // ref takes one more reference, or reports false when the pin budget has no room for it.
 func (p *payload) ref() bool {
-	if p.pin != nil && !p.pin.refs.take(1) {
+	if p.pin != nil && !p.pin.try(&p.pin.refs, 1) {
 		return false
 	}
 	p.refs.Add(1)
@@ -271,8 +282,9 @@ type owner struct {
 	settled   bool
 	dead      bool
 	stop      bool
-	rr        int  // channel the next admission pass starts with
-	moved     bool // something that can change admission happened since the last readiness notice
+	rr        int    // channel the next admission pass starts with
+	onCmd     func() // test hook, run at the start of each command
+	moved     bool   // something that can change admission happened since the last readiness notice
 	closeCode uint32
 	cause     error
 }
@@ -359,6 +371,9 @@ func (c *Conn) readLoop() {
 }
 
 func (c *Conn) onCommand(cmd command) {
+	if c.onCmd != nil {
+		c.onCmd() // test hook
+	}
 	switch cmd.kind {
 	case cmdSend:
 		if c.settled { // the connection ended while the send was in transit
@@ -504,7 +519,7 @@ func (c *Conn) pump() {
 		default:
 			if c.moved {
 				c.moved = false
-				c.notifyReady()
+				c.rdy.fire()
 			}
 			c.kickRead()
 			if c.closing && !c.readBusy && !c.closeSent {
@@ -960,6 +975,9 @@ func (c *Conn) freeBuffer(slot, gen uint32) {
 		if r, ok := c.owners[bufferKey(slot, gen)]; ok { // the copy is gone, so its bytes are free
 			delete(c.owners, bufferKey(slot, gen))
 			c.uncharge(r)
+			if pb := r.pl.pin; pb != nil && pb.starved.Swap(false) {
+				pb.rdy.fire() // a refusal was waiting for room that this send has just freed
+			}
 		}
 	}
 }

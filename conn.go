@@ -134,7 +134,8 @@ func (c *Conn) Send(ctx context.Context, parts ...[]byte) error {
 	case err := <-req.reply:
 		return err
 	case <-ctx.Done():
-		return ctx.Err() // the owner drops a canceled request the next time it runs
+		c.signal() // wake an idle owner so it drops the canceled request
+		return ctx.Err()
 	}
 }
 
@@ -185,6 +186,14 @@ func (c *Conn) post(cmd command) bool {
 	}
 }
 
+// signal wakes the owner without blocking. The channel holds one wake-up, so signals coalesce.
+func (c *Conn) signal() {
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (c *Conn) sendErr() error {
 	if c.err == nil || errors.Is(c.err, io.EOF) {
 		return ErrClosed
@@ -211,10 +220,7 @@ func (d *Delivery) Release() {
 		d.c.relMu.Lock()
 		d.c.relOps = append(d.c.relOps, d.op)
 		d.c.relMu.Unlock()
-		select {
-		case d.c.wake <- struct{}{}:
-		default: // a wake-up is already pending
-		}
+		d.c.signal()
 	})
 }
 

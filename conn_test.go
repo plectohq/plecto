@@ -356,3 +356,35 @@ func TestCancelDoesNotGrowGoroutines(t *testing.T) {
 	wantBytes(t, []byte("ok"), d.Parts()[0])
 	d.Release()
 }
+
+// A send canceled while parked for credit must not keep its payload copy when the owner is
+// idle and no other event follows.
+func TestCanceledParkedSendIsDropped(t *testing.T) {
+	const size = 8 << 20
+	a, b := pair(t, plecto.Config{Channel: "c"},
+		plecto.Config{Channel: "c", WindowBytes: 16 << 20, MaxMessageBytes: size, WindowMessages: 1})
+	noErr(t, a.Send(testCtx(t), []byte("x")))
+	held := receive(t, b) // the only message slot is in use, so the next send waits for credit
+	heap := func() uint64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	payload := make([]byte, size)
+	before := heap()
+	ctx, cancel := context.WithTimeout(testCtx(t), 50*time.Millisecond)
+	defer cancel()
+	errIs(t, a.Send(ctx, payload), context.DeadlineExceeded)
+	time.Sleep(100 * time.Millisecond) // no release, receive or read follows
+	after := heap()
+	runtime.KeepAlive(payload) // keep the caller's copy in both measurements
+	if after > before+size/2 {
+		t.Fatalf("heap grew from %d to %d: the canceled send's copy is still held", before, after)
+	}
+	held.Release()
+	noErr(t, a.Send(testCtx(t), []byte("next")))
+	d := receive(t, b)
+	wantBytes(t, []byte("next"), d.Parts()[0])
+	d.Release()
+}

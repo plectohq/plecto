@@ -19,13 +19,19 @@ const nodeQueue = 4
 // to MaxPeers times that). MaxPeers bounds the number of peers.
 var maxNodeInboundBytes uint64 = 256 << 20
 
-// maxNodePinnedBytes caps the physical bytes of message copies that NodeChannel.TrySend keeps
-// alive at once, counting each shared copy once. A send that would exceed it gets SendWouldBlock
-// without being copied. Per-peer send budgets still charge every recipient the full size, so the
-// pinned bytes can never exceed their sum either. Request bookkeeping (at most 64 length words per
-// copy and one small struct per recipient) is not counted; the 1 KiB charged to a peer's budget for
-// every send stands for it. References per copy are at most one per recipient plus the caller's.
-var maxNodePinnedBytes int64 = 256 << 20
+// maxNodePinnedBytes caps what NodeChannel.TrySend keeps alive in message copies: each shared copy
+// counts once, as its bytes plus payloadOverhead for the copy's own object and part lengths.
+// A send that would exceed it gets SendWouldBlock without being copied. maxNodePinnedRefs
+// separately caps the references to copies that are outstanding (one per accepted recipient, plus
+// the caller's while it is handing the message out), and stands for the per-recipient request
+// metadata at up to 1 KiB each (the same figure each peer's own send budget charges per send), so
+// at most 64 MiB. Per-peer send budgets still charge every recipient the full size. These two
+// limits are not a total-process-memory limit: they leave out the Go runtime, goroutine stacks,
+// the 8 MiB-or-more send buffers of peers that use Send, inbound data and the application itself.
+var (
+	maxNodePinnedBytes int64 = 256 << 20
+	maxNodePinnedRefs  int64 = 1 << 16
+)
 
 // ErrForeignPeer reports a nil Peer, or one that belongs to another Node, in a recipient set.
 var ErrForeignPeer = errors.New("plecto: peer does not belong to this Node")
@@ -62,7 +68,11 @@ type Peer struct {
 	gen  uint64
 	conn *Conn
 	n    *Node
-	// guarded by n.mu: the peer's slot and reservation return once it is lost and hold is zero
+	acct *peerAcct // shared by copies of the Peer value
+}
+
+// peerAcct is guarded by Node.mu: the peer's slot and reservation return once it is lost and hold is zero.
+type peerAcct struct {
 	hold  int // forwarders still running plus deliveries not yet released
 	lost  bool
 	freed bool
@@ -71,7 +81,7 @@ type Peer struct {
 // unhold drops one hold on p and returns its slot and reservation if that was the last one after loss.
 func (n *Node) unhold(p *Peer, delta int) {
 	n.mu.Lock()
-	p.hold += delta
+	p.acct.hold += delta
 	n.maybeFree(p)
 	n.mu.Unlock()
 }
@@ -79,8 +89,8 @@ func (n *Node) unhold(p *Peer, delta int) {
 // maybeFree returns the slot and reserved bytes of a lost peer, exactly once, when nothing from it
 // is queued, held or being forwarded any more. Callers hold n.mu.
 func (n *Node) maybeFree(p *Peer) {
-	if p.lost && p.hold == 0 && !p.freed {
-		p.freed = true
+	if p.acct.lost && p.acct.hold == 0 && !p.acct.freed {
+		p.acct.freed = true
 		n.slots--
 		n.reserved -= n.perPeer
 	}
@@ -108,7 +118,7 @@ func NewNode(cfg Config) (*Node, error) {
 	if n.perPeer > maxNodeInboundBytes {
 		return nil, errors.New("plecto: one peer's receive windows exceed the Node's inbound limit")
 	}
-	n.pin = &pinBudget{limit: maxNodePinnedBytes}
+	n.pin = &pinBudget{bytes: gauge{limit: maxNodePinnedBytes}, refs: gauge{limit: maxNodePinnedRefs}}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
 	return n, nil
 }
@@ -167,7 +177,7 @@ func (n *Node) Attach(ctx context.Context, nc net.Conn) (*Peer, error) {
 		return nil, err
 	}
 	n.nextGen++
-	p := &Peer{gen: n.nextGen, conn: conn, n: n, hold: len(n.names)}
+	p := &Peer{gen: n.nextGen, conn: conn, n: n, acct: &peerAcct{hold: len(n.names)}}
 	n.peers = append(n.peers, p)
 	n.wg.Add(len(n.names) + 1)
 	n.mu.Unlock()
@@ -209,7 +219,7 @@ func (n *Node) forgetWhenLost(p *Peer) {
 			break
 		}
 	}
-	p.lost = true
+	p.acct.lost = true
 	n.maybeFree(p)
 	n.mu.Unlock()
 }
@@ -264,9 +274,12 @@ func (c *NodeChannel) Receive(ctx context.Context) (*Delivery, error) {
 // SendStatus per distinct peer, in the order of first appearance, with the meaning given for
 // Channel.TrySend; a refusal for one peer never undoes an acceptance for another, and a peer that
 // was lost since the caller took its snapshot gets SendUnavailable. Before anything is sent it
-// returns ErrForeignPeer for a nil peer or one from another Node, ErrTooManyPeers when to is
+// returns ErrForeignPeer for a nil peer or one from another Node (copies of one Peer value are
+// the same peer), ErrTooManyPeers when to is
 // longer than the Node's MaxPeers, and an error for a message that is not 1 to 64 parts or a
-// context that has ended; an empty to succeeds and sends nothing. A message over the send limit
+// context that has ended; an empty to succeeds and sends nothing. If the context ends part way,
+// TrySend returns the error with a full vector: earlier peers keep their outcomes and the rest
+// are SendNotAttempted. A message over the send limit
 // gets SendTooLarge for every peer. The message is copied once, on the first peer that has room,
 // and every accepting peer holds a reference to that one immutable copy until its own send
 // completes, so memory is one copy, while each peer's send budget is charged the full size.
@@ -276,14 +289,14 @@ func (c *NodeChannel) TrySend(ctx context.Context, to []*Peer, parts ...[]byte) 
 	if len(to) > n.maxPeers {
 		return nil, ErrTooManyPeers
 	}
-	seen := make(map[*Peer]bool, len(to))
+	seen := make(map[*Conn]bool, len(to)) // a peer generation is its connection, so copies of a Peer value match
 	uniq := make([]*Peer, 0, len(to))
 	for _, p := range to {
-		if p == nil || p.n != n {
+		if p == nil || p.n != n || p.conn == nil {
 			return nil, ErrForeignPeer
 		}
-		if !seen[p] {
-			seen[p] = true
+		if !seen[p.conn] {
+			seen[p.conn] = true
 			uniq = append(uniq, p)
 		}
 	}
@@ -298,11 +311,15 @@ func (c *NodeChannel) TrySend(ctx context.Context, to []*Peer, parts ...[]byte) 
 	out := make([]SendStatus, 0, len(uniq))
 	src := &payloadSrc{parts: parts, total: total, pin: n.pin, onFree: n.onFree}
 	defer src.release()
-	for _, p := range uniq {
+	for i, p := range uniq {
 		st := SendTooLarge
 		if !tooLarge {
 			if st, err = p.conn.Channel(c.name).trySend(ctx, src); err != nil {
-				return out, err // the context ended part way; out holds the peers already tried
+				// The context ended part way: earlier peers keep their outcomes, the rest were not tried.
+				for range uniq[i:] {
+					out = append(out, SendNotAttempted)
+				}
+				return out, err
 			}
 		}
 		out = append(out, st)

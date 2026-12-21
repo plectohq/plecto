@@ -98,23 +98,37 @@ type payload struct {
 	lengths []uint32
 	refs    atomic.Int32
 	pin     *pinBudget
+	charged int64  // bytes taken from pin for this copy
 	onFree  func() // test hook
 }
 
 // pinBudget caps the physical bytes of payload copies that a group of recipients (a Node) keeps
 // alive, however many recipients share each copy. It limits admission: take fails rather than waits.
 type pinBudget struct {
+	bytes, refs gauge // payload bytes (with fixed overhead), and outstanding references to copies
+}
+
+// gauge is a counter with a hard limit. take never exceeds the limit, even under concurrent calls.
+type gauge struct {
 	used  atomic.Int64
 	limit int64
 }
 
-func (b *pinBudget) take(n int64) bool {
-	if b.used.Add(n) > b.limit {
-		b.used.Add(-n)
-		return false
+func (g *gauge) take(n int64) bool {
+	for {
+		u := g.used.Load()
+		if u+n > g.limit { // u <= limit and n is at most 16 MiB + 1 KiB, so this cannot overflow
+			return false
+		}
+		if g.used.CompareAndSwap(u, u+n) {
+			return true
+		}
 	}
-	return true
 }
+
+// payloadOverhead is charged to the pin budget for each copy, on top of its bytes, for the payload
+// object and its part lengths (72 bytes plus at most 64 words); see TestPinOverheadsCoverMetadata.
+const payloadOverhead = 1 << 10
 
 // payloadSrc builds a message's payload the first time a recipient needs it, so a refusal before
 // that copies nothing. It holds a reference until release. One goroutine uses a payloadSrc: the
@@ -131,10 +145,19 @@ type payloadSrc struct {
 // the pin budget has no room for it.
 func (s *payloadSrc) get() *payload {
 	if s.pl == nil {
-		if s.pin != nil && !s.pin.take(int64(s.total)) {
-			return nil
+		var charged int64
+		if s.pin != nil {
+			charged = int64(s.total) + payloadOverhead
+			if !s.pin.bytes.take(charged) {
+				return nil
+			}
+			if !s.pin.refs.take(1) { // the caller's own reference
+				s.pin.bytes.used.Add(-charged)
+				return nil
+			}
 		}
-		p := &payload{buf: make([]byte, 0, s.total), lengths: make([]uint32, len(s.parts)), pin: s.pin, onFree: s.onFree}
+		p := &payload{buf: make([]byte, 0, s.total), lengths: make([]uint32, len(s.parts)), pin: s.pin,
+			charged: charged, onFree: s.onFree}
 		for i, part := range s.parts {
 			p.buf = append(p.buf, part...)
 			p.lengths[i] = uint32(len(part))
@@ -152,11 +175,23 @@ func (s *payloadSrc) release() {
 	}
 }
 
+// ref takes one more reference, or reports false when the pin budget has no room for it.
+func (p *payload) ref() bool {
+	if p.pin != nil && !p.pin.refs.take(1) {
+		return false
+	}
+	p.refs.Add(1)
+	return true
+}
+
 func (p *payload) unref() {
+	if p.pin != nil {
+		p.pin.refs.used.Add(-1)
+	}
 	if p.refs.Add(-1) == 0 {
 		pinnedBytes.Add(-int64(len(p.buf)))
 		if p.pin != nil {
-			p.pin.used.Add(-int64(len(p.buf)))
+			p.pin.bytes.used.Add(-p.charged)
 		}
 		p.buf, p.lengths = nil, nil
 		if p.onFree != nil {
@@ -165,10 +200,13 @@ func (p *payload) unref() {
 	}
 }
 
-// newSendReq takes a reference on pl. The caller has already taken len(pl.buf) plus sendOverhead
-// bytes from the budget; the reference returns with them (see uncharge).
+// newSendReq takes a reference on pl, or returns nil if the pin budget has none to give. The caller
+// has already taken len(pl.buf) plus sendOverhead bytes from the budget; the reference returns with
+// them (see uncharge).
 func newSendReq(ctx context.Context, pl *payload, chIdx int) *sendReq {
-	pl.refs.Add(1)
+	if !pl.ref() {
+		return nil
+	}
 	return &sendReq{
 		ctx: ctx, pl: pl, reply: make(chan error, 1), charged: true,
 		n: uint64(len(pl.buf)) + sendOverhead, chIdx: chIdx,

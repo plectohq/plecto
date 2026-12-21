@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // The Node reserves each peer's receive windows against its inbound byte limit before it accepts the peer.
@@ -305,4 +306,197 @@ func TestNodeTrySendPhysicalCap(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// The fixed charges stand for the real metadata; a field added later must not outgrow them silently.
+func TestPinOverheadsCoverMetadata(t *testing.T) {
+	const lengthWords, chanHeader, eventRecord, mapEntries = 64 * 4, 96, 32 + 64*4, 3 * 64
+	if got := unsafe.Sizeof(payload{}) + lengthWords; got > payloadOverhead {
+		t.Fatalf("payload metadata %d bytes exceeds payloadOverhead %d", got, payloadOverhead)
+	}
+	if got := unsafe.Sizeof(sendReq{}) + 2*chanHeader + eventRecord + mapEntries; got > sendOverhead {
+		t.Fatalf("request metadata %d bytes exceeds sendOverhead %d", got, sendOverhead)
+	}
+}
+
+func blockedNode(t *testing.T, peers int) (*Node, []*Peer, []*blockConn, *atomic.Int32) {
+	t.Helper()
+	cfg := Config{Channel: "control", MaxPeers: peers}
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = n.Close() })
+	freed := new(atomic.Int32)
+	n.onFree = func() { freed.Add(1) }
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	var ps []*Peer
+	var bcs []*blockConn
+	for range peers {
+		p, _, bc := attachBlockable(t, ctx, n, ln, cfg)
+		close(bc.block) // the peer's owner blocks in its first write
+		ps, bcs = append(ps, p), append(bcs, bc)
+	}
+	return n, ps, bcs, freed
+}
+
+func accountsZero(t *testing.T, n *Node) {
+	t.Helper()
+	waitFor(t, "the pin budget to drain", func() bool { return n.pin.bytes.used.Load() == 0 && n.pin.refs.used.Load() == 0 })
+}
+
+// The reference cap refuses recipients without a copy per refusal, and refunds exactly.
+func TestNodeTrySendReferenceCap(t *testing.T) {
+	old := maxNodePinnedRefs
+	maxNodePinnedRefs = 5 // a call holds one reference of its own, so two copies of two recipients leave room for none
+	defer func() { maxNodePinnedRefs = old }()
+	n, peers, bcs, freed := blockedNode(t, 6)
+	ctx := context.Background()
+	ch := n.Channel("control")
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := ch.TrySend(canceled, peers[:1], []byte("x")); err == nil {
+		t.Fatal("a canceled context sent")
+	}
+	for i := 0; i < 4; i += 2 {
+		got, err := ch.TrySend(ctx, peers[i:i+2], []byte("x"))
+		if err != nil || got[0] != SendAccepted || got[1] != SendAccepted {
+			t.Fatalf("send %d: %v %v", i/2, got, err)
+		}
+	}
+	if got := n.pin.refs.used.Load(); got != 4 {
+		t.Fatalf("%d references outstanding, want 4", got)
+	}
+	got, err := ch.TrySend(ctx, peers[4:6], []byte("x"))
+	if err != nil || got[0] != SendWouldBlock || got[1] != SendWouldBlock {
+		t.Fatalf("over the reference cap: %v %v", got, err)
+	}
+	if got := n.pin.refs.used.Load(); got != 4 {
+		t.Fatalf("%d references after a refusal, want 4", got)
+	}
+	for _, bc := range bcs {
+		close(bc.release)
+	}
+	accountsZero(t, n)
+	if freed.Load() != 3 { // two shared copies and the refused call's own copy
+		t.Fatalf("freed %d copies, want 3", freed.Load())
+	}
+	nodeBudgetsZero(t, peers...)
+}
+
+// An empty message still costs its fixed overhead, so empty messages cannot be pinned without bound.
+func TestNodeTrySendEmptyMessagesPayOverhead(t *testing.T) {
+	old := maxNodePinnedBytes
+	maxNodePinnedBytes = 3 * payloadOverhead
+	defer func() { maxNodePinnedBytes = old }()
+	n, peers, bcs, _ := blockedNode(t, 4)
+	ch := n.Channel("control")
+	for i := range 3 {
+		got, err := ch.TrySend(context.Background(), peers[i:i+1], []byte{})
+		if err != nil || got[0] != SendAccepted {
+			t.Fatalf("empty send %d: %v %v", i, got, err)
+		}
+	}
+	if got := n.pin.bytes.used.Load(); got != 3*payloadOverhead {
+		t.Fatalf("%d bytes charged for three empty messages, want %d", got, 3*payloadOverhead)
+	}
+	got, err := ch.TrySend(context.Background(), peers[3:4], []byte{})
+	if err != nil || got[0] != SendWouldBlock {
+		t.Fatalf("fourth empty message: %v %v, want would block", got, err)
+	}
+	for _, bc := range bcs {
+		close(bc.release)
+	}
+	accountsZero(t, n)
+}
+
+// Concurrent senders never push the pin counters past their limits, and everything is refunded.
+func TestNodeTrySendSaturationStaysWithinLimits(t *testing.T) {
+	oldB, oldR := maxNodePinnedBytes, maxNodePinnedRefs
+	maxNodePinnedBytes, maxNodePinnedRefs = 3*(64<<10+payloadOverhead), 12
+	defer func() { maxNodePinnedBytes, maxNodePinnedRefs = oldB, oldR }()
+	cfg := Config{Channel: "control", MaxPeers: 4}
+	n, err := NewNode(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	var peers []*Peer
+	for range 4 {
+		p, w, _ := attachBlockable(t, ctx, n, ln, cfg)
+		peers = append(peers, p)
+		go func() { // the worker drains so that copies are freed as writes finish
+			for {
+				d, err := w.Receive(ctx)
+				if err != nil {
+					return
+				}
+				d.Release()
+			}
+		}()
+	}
+	stop, monitored := make(chan struct{}), make(chan struct{})
+	var over atomic.Int32
+	limitB, limitR := maxNodePinnedBytes, maxNodePinnedRefs
+	go func() {
+		defer close(monitored)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if n.pin.bytes.used.Load() > limitB || n.pin.refs.used.Load() > limitR ||
+				n.pin.bytes.used.Load() < 0 || n.pin.refs.used.Load() < 0 {
+				over.Add(1)
+			}
+			time.Sleep(50 * time.Microsecond)
+		}
+	}()
+	var wg sync.WaitGroup
+	var accepted, refused atomic.Int32
+	msg := bytes.Repeat([]byte("s"), 64<<10)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				got, err := n.Channel("control").TrySend(ctx, peers, msg)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				for _, st := range got {
+					if st == SendAccepted {
+						accepted.Add(1)
+					} else if st == SendWouldBlock {
+						refused.Add(1)
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(stop)
+	<-monitored
+	if over.Load() != 0 {
+		t.Fatalf("a pin counter left its limits %d times", over.Load())
+	}
+	if accepted.Load() == 0 || refused.Load() == 0 {
+		t.Fatalf("accepted %d, refused %d: the limits were not exercised", accepted.Load(), refused.Load())
+	}
+	accountsZero(t, n)
 }

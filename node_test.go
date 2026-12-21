@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -669,4 +670,66 @@ func TestNodeTrySendSharesOnePayloadCopy(t *testing.T) {
 	if grown > 3<<20 { // one copy plus slack; eight copies would be 8 MiB
 		t.Fatalf("heap grew by %d bytes for a 1 MiB message sent to %d blocked peers", grown, peers)
 	}
+}
+
+// A caller may copy a Peer value; the copy is the same peer, so the set has one entry and one delivery.
+func TestNodeTrySendDeduplicatesCopiedPeerValues(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p0, w0 := attachWorker(t, n, ln)
+	p1, _ := attachWorker(t, n, ln)
+	cp := *p0
+	got, err := n.Channel("control").TrySend(testCtx(t), []*plecto.Peer{p0, p1, &cp}, []byte("once"))
+	noErr(t, err)
+	if len(got) != 2 || got[0] != plecto.SendAccepted || got[1] != plecto.SendAccepted {
+		t.Fatalf("statuses %v, want two accepted", got)
+	}
+	d := receive2(t, w0.Channel("control"))
+	d.Release()
+	rctx, cancel := context.WithTimeout(testCtx(t), 200*time.Millisecond)
+	defer cancel()
+	if _, err := w0.Channel("control").Receive(rctx); err == nil {
+		t.Fatal("the copied handle delivered a second message")
+	}
+}
+
+// stepCtx reports a canceled context from its n-th Err call on.
+type stepCtx struct {
+	context.Context
+	calls atomic.Int32
+	nils  int32
+}
+
+func (c *stepCtx) Err() error {
+	if c.calls.Add(1) > c.nils {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestNodeTrySendCancelAfterFirstAcceptKeepsFullVector(t *testing.T) {
+	n, ln := newNodeAndListener(t)
+	p0, w0 := attachWorker(t, n, ln)
+	p1, w1 := attachWorker(t, n, ln)
+	p2, w2 := attachWorker(t, n, ln)
+	// Err calls that must stay nil: the pre-loop check, peer 0's own check, and the owner's check of peer 0's request.
+	ctx := &stepCtx{Context: testCtx(t), nils: 3}
+	got, err := n.Channel("control").TrySend(ctx, []*plecto.Peer{p0, p1, p2}, []byte("first only"))
+	errIs(t, err, context.Canceled)
+	want := []plecto.SendStatus{plecto.SendAccepted, plecto.SendNotAttempted, plecto.SendNotAttempted}
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("statuses %v, want %v", got, want)
+	}
+	d := receive2(t, w0.Channel("control"))
+	if !bytes.Equal(d.Parts()[0], []byte("first only")) {
+		t.Fatalf("got %q", d.Parts()[0])
+	}
+	d.Release()
+	for _, w := range []*plecto.Conn{w1, w2} {
+		rctx, cancel := context.WithTimeout(testCtx(t), 200*time.Millisecond)
+		if _, err := w.Channel("control").Receive(rctx); err == nil {
+			t.Fatal("a peer that was not attempted received the message")
+		}
+		cancel()
+	}
+	_ = p1
 }

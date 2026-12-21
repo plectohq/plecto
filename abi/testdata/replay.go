@@ -681,7 +681,8 @@ func exchange(input io.Writer, output io.Reader, test scenario, trace *replayTra
 			return err
 		}
 	}
-	if test.data != nil && !test.deferCredit && !test.shortReady && readyOp != 0 {
+	if (test.data != nil || test.fragments || test.fragmentCase != "") &&
+		!test.deferCredit && !test.shortReady && readyOp != 0 {
 		if err := completeWrite(input, readyOp, uint32(len(localReady))); err != nil {
 			return err
 		}
@@ -3520,7 +3521,7 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 		}
 		return expectStatus(output, abi.ErrorBatch)
 	}
-	if err := expectStatus(output, 2); err != nil {
+	if err := expectStatus(output, 3); err != nil {
 		return err
 	}
 	canceledTimer, _, err := readAssemblyDeadlineAction(output, channel, true)
@@ -3531,6 +3532,11 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 		return fmt.Errorf("assembly cancellation token %d, want %d", canceledTimer, timer)
 	}
 	delivery, err := readDeliveryAction(output, handle, wanted, channel, test.lengths)
+	if err != nil {
+		return err
+	}
+	// LAST leaves the next connection read outstanding while the application owns the payload.
+	nextHeader, err := request(output, abi.ActionReadHeader, 12)
 	if err != nil {
 		return err
 	}
@@ -3560,16 +3566,15 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 	if err := writeEvent(input, abi.EventDeliveryReleased, delivery, nil, scenario{}); err != nil {
 		return err
 	}
-	var nextHeader uint32
 	if !test.lossAfter && test.creditCase != "pending" {
 		mode := test.creditCase
 		if mode == "" {
 			mode = "exact"
 		}
 		nextHeader, err = releaseBufferCredit(output, input, &ledger, handle, mode, channel,
-			sumLengths(test.lengths), trace)
+			sumLengths(test.lengths), nextHeader, trace)
 	} else {
-		nextHeader, err = releaseBuffer(output, &ledger, handle, test.lossAfter)
+		nextHeader, err = releaseBuffer(output, &ledger, handle, test.lossAfter, nextHeader)
 	}
 	if err != nil {
 		return err
@@ -3616,13 +3621,15 @@ func exchangeData(input io.Writer, output io.Reader, header, channel uint32, tes
 }
 
 type fragmentState struct {
-	handle   buffer.Handle
-	capacity uint32
-	offset   uint32
-	lengths  []uint32
-	timer    uint32
-	deadline uint64
-	delivery uint32
+	handle     buffer.Handle
+	capacity   uint32
+	offset     uint32
+	lengths    []uint32
+	timer      uint32
+	deadline   uint64
+	delivery   uint32
+	channel    uint32
+	nextHeader uint32
 }
 
 func exchangeFragments(input io.Writer, output io.Reader, header uint32) error {
@@ -3647,9 +3654,13 @@ func exchangeFragments(input io.Writer, output io.Reader, header uint32) error {
 	if err != nil {
 		return fmt.Errorf("channel B LAST: %w", err)
 	}
+	pendingHeader := stateB.nextHeader
 	header, err = releaseFragment(input, output, stateB, &ledger)
 	if err != nil {
 		return err
+	}
+	if header != pendingHeader {
+		return fmt.Errorf("channel B release changed pending header operation %d to %d", pendingHeader, header)
 	}
 	stateA, err = receiveFinalFragment(input, output, header, 7, wire.Last, stateA, &ledger, "e")
 	if err != nil {
@@ -3693,6 +3704,7 @@ func exchangeFragments(input io.Writer, output io.Reader, header uint32) error {
 
 func receiveFragment(input io.Writer, output io.Reader, header, channel uint32, flags uint8,
 	state *fragmentState, ledger *buffer.Ledger, chunk string) (uint32, error) {
+	state.channel = channel
 	raw, err := fragmentFrame(channel, flags, state.lengths, chunk)
 	if err != nil {
 		return 0, err
@@ -3770,6 +3782,7 @@ func receiveFragment(input io.Writer, output io.Reader, header, channel uint32, 
 
 func receiveFinalFragment(input io.Writer, output io.Reader, header, channel uint32, flags uint8,
 	state *fragmentState, ledger *buffer.Ledger, chunk string) (*fragmentState, error) {
+	state.channel = channel
 	raw, err := fragmentFrame(channel, flags, nil, chunk)
 	if err != nil {
 		return nil, err
@@ -3798,7 +3811,7 @@ func receiveFinalFragment(input io.Writer, output io.Reader, header, channel uin
 	if state.offset != state.capacity {
 		return nil, fmt.Errorf("LAST ended at %d of %d bytes", state.offset, state.capacity)
 	}
-	if err := expectStatus(output, 2); err != nil {
+	if err := expectStatus(output, 3); err != nil {
 		return nil, err
 	}
 	cancelToken, _, err := readAssemblyDeadlineAction(output, channel, true)
@@ -3813,6 +3826,10 @@ func receiveFinalFragment(input io.Writer, output io.Reader, header, channel uin
 		return nil, err
 	}
 	state.delivery = delivery
+	state.nextHeader, err = request(output, abi.ActionReadHeader, 12)
+	if err != nil {
+		return nil, err
+	}
 	return state, nil
 }
 
@@ -3915,12 +3932,13 @@ func releaseFragment(input io.Writer, output io.Reader, state *fragmentState, le
 	if err := writeEvent(input, abi.EventDeliveryReleased, state.delivery, nil, scenario{}); err != nil {
 		return 0, err
 	}
-	header, err := releaseBuffer(output, ledger, state.handle, false)
+	header, err := releaseBufferCredit(output, input, ledger, state.handle, "exact", state.channel,
+		state.capacity, state.nextHeader, nil)
 	if err != nil {
 		return 0, err
 	}
-	if stateA, ok := ledger.Bytes(state.handle); ok || ledger.Release(state.handle) {
-		return 0, fmt.Errorf("released assembly buffer remains live: %v", stateA != nil)
+	if _, ok := ledger.Bytes(state.handle); ok || ledger.Release(state.handle) {
+		return 0, fmt.Errorf("released assembly buffer remains live")
 	}
 	return header, nil
 }
@@ -3980,10 +3998,11 @@ func exchangeEmptyMessage(input io.Writer, output io.Reader, header, channel uin
 		return err
 	}
 	state := &fragmentState{handle: handle, capacity: 0, lengths: []uint32{0}}
+	state.channel = channel
 	if err := completePayloadFragment(input, operation, state, 0); err != nil {
 		return err
 	}
-	if err := expectStatus(output, 2); err != nil {
+	if err := expectStatus(output, 3); err != nil {
 		return err
 	}
 	cancelToken, _, err := readAssemblyDeadlineAction(output, channel, true)
@@ -3998,6 +4017,10 @@ func exchangeEmptyMessage(input io.Writer, output io.Reader, header, channel uin
 		return err
 	}
 	state.delivery = delivery
+	state.nextHeader, err = request(output, abi.ActionReadHeader, 12)
+	if err != nil {
+		return err
+	}
 	_, err = releaseFragment(input, output, state, &ledger)
 	if err != nil {
 		return err
@@ -4094,6 +4117,7 @@ func exerciseMaximumFrame(input io.Writer, output io.Reader, header uint32) erro
 
 func receiveFinalFirst(input io.Writer, output io.Reader, header, channel uint32, state *fragmentState,
 	ledger *buffer.Ledger, chunk string) (uint32, error) {
+	state.channel = channel
 	raw, err := fragmentFrame(channel, wire.First|wire.Last, state.lengths, chunk)
 	if err != nil {
 		return 0, err
@@ -4142,7 +4166,7 @@ func receiveFinalFirst(input io.Writer, output io.Reader, header, channel uint32
 	if err := completePayloadFragment(input, operation, state, wanted); err != nil {
 		return 0, err
 	}
-	if err := expectStatus(output, 2); err != nil {
+	if err := expectStatus(output, 3); err != nil {
 		return 0, err
 	}
 	cancelToken, _, err := readAssemblyDeadlineAction(output, channel, true)
@@ -4157,7 +4181,8 @@ func receiveFinalFirst(input io.Writer, output io.Reader, header, channel uint32
 	if err != nil {
 		return 0, err
 	}
-	return 0, nil
+	state.nextHeader, err = request(output, abi.ActionReadHeader, 12)
+	return state.nextHeader, err
 }
 
 func exerciseMaximumMessage(input io.Writer, output io.Reader, header uint32) error {
@@ -4599,12 +4624,12 @@ func readDeliveryAction(output io.Reader, handle buffer.Handle, wanted, channel 
 	return operation, nil
 }
 
-func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Handle, closed bool) (uint32, error) {
-	count := int32(2)
-	if closed {
-		count = 1
+func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Handle, closed bool,
+	pendingHeader uint32) (uint32, error) {
+	if !closed && pendingHeader == 0 {
+		return 0, fmt.Errorf("buffer release has no outstanding header operation")
 	}
-	if err := expectStatus(output, count); err != nil {
+	if err := expectStatus(output, 1); err != nil {
 		return 0, err
 	}
 	var record [abi.RecordSize]byte
@@ -4627,14 +4652,17 @@ func releaseBuffer(output io.Reader, ledger *buffer.Ledger, expected buffer.Hand
 		return 0, fmt.Errorf("buffer release refers to the wrong or expired generation")
 	}
 	if !closed {
-		return request(output, abi.ActionReadHeader, 12)
+		return pendingHeader, nil
 	}
 	return 0, nil
 }
 
 func releaseBufferCredit(output io.Reader, input io.Writer, ledger *buffer.Ledger, expected buffer.Handle,
-	mode string, channel, payloadBytes uint32, trace *replayTrace) (uint32, error) {
-	if err := expectStatus(output, 3); err != nil {
+	mode string, channel, payloadBytes, pendingHeader uint32, trace *replayTrace) (uint32, error) {
+	if pendingHeader == 0 {
+		return 0, fmt.Errorf("CREDIT release has no outstanding header operation")
+	}
+	if err := expectStatus(output, 2); err != nil {
 		return 0, err
 	}
 	var record [abi.RecordSize]byte
@@ -4673,10 +4701,7 @@ func releaseBufferCredit(output io.Reader, input io.Writer, ledger *buffer.Ledge
 		binary.BigEndian.Uint32(frame.Body) != payloadBytes || binary.BigEndian.Uint32(frame.Body[4:]) != 1 {
 		return 0, fmt.Errorf("decoded CREDIT frame did not preserve receiver ID and exact deltas: %v", err)
 	}
-	header, err := request(output, abi.ActionReadHeader, 12)
-	if err != nil {
-		return 0, err
-	}
+	header := pendingHeader
 	if mode == "close-inflight" {
 		if err := closePeer(input, output); err != nil {
 			return 0, err

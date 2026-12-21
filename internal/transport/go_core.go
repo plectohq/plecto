@@ -42,6 +42,7 @@ type coreHost struct {
 	ready              bool
 	deliveries         int
 	credits            int
+	completedCreditWrites uint32
 	localDone          int
 	releases           int
 	frames             [][]byte
@@ -348,7 +349,14 @@ func (h *coreHost) writeAction(action abiAction) error {
 		h.addTrace(fmt.Sprintf("DATA write complete op=%d bytes=%d calls=%d", action.op, written, frameCalls))
 	}
 	if action.kind == abi.ActionWriteFrame {
-		return h.step(abiEvent{kind: abi.EventWriteComplete, op: action.op, meta: u32(uint32(written))})
+		if err := h.step(abiEvent{kind: abi.EventWriteComplete, op: action.op, meta: u32(uint32(written))}); err != nil {
+			return err
+		}
+		if len(frame) >= 12 && frame[2] == 5 {
+			h.completedCreditWrites++
+			h.maybeCloseFragmentedRoundTrip()
+		}
+		return nil
 	}
 	return h.step(abiEvent{kind: abi.EventWriteComplete, op: action.op, meta: u32(uint32(written))})
 }
@@ -523,6 +531,7 @@ func (h *coreHost) readAction(action abiAction) error {
 		} else {
 			return errors.New("core released an unknown buffer handle")
 		}
+		h.maybeCloseFragmentedRoundTrip()
 		return nil
 	case abi.ActionSendLocalDone:
 		h.localDone++
@@ -668,9 +677,7 @@ func (h *coreHost) markFrame() error {
 	}
 	h.credits++
 	if h.fragmented {
-		if !h.keepConnectionOpen {
-			h.closeRequested = true
-		}
+		h.maybeCloseFragmentedRoundTrip()
 		return nil
 	}
 	if h.credits == 1 {
@@ -682,6 +689,13 @@ func (h *coreHost) markFrame() error {
 		return nil
 	}
 	return errors.New("received an unexpected extra CREDIT")
+}
+
+func (h *coreHost) maybeCloseFragmentedRoundTrip() {
+	if h.fragmented && !h.keepConnectionOpen && h.credits > 0 && h.completedCreditWrites > 0 &&
+		len(h.receiveParts) > 0 && len(h.buffers) == 0 && len(h.receiveBuffers) == 0 {
+		h.closeRequested = true
+	}
 }
 
 func bufferKey(slot, generation uint32) uint64 {

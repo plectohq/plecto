@@ -45,12 +45,16 @@ class CoreHost {
     this.frame = null;
     this.dataFrames = [];
     this.sentDataFrames = [];
+    this.dataWireOperations = [];
+    this.earlyCreditOperations = [];
     this.credits = [];
     this.receivedCredits = [];
+    this.writtenCredits = 0;
     this.deliveries = [];
     this.releases = 0;
     this.ready = false;
     this.closed = false;
+    this.finishing = false;
     this.rx = Buffer.alloc(0);
     this.generations = new Uint32Array(64);
     this.allocations = [];
@@ -61,6 +65,7 @@ class CoreHost {
     this.sendLifecycle = [];
     this.writeLifecycle = [];
     this.deferReadActions = 0;
+    this.deferPendingEventDrain = 0;
     this.allowCreditBody = false;
     this.deferredReadActions = [];
     this.pendingEvents = [];
@@ -151,15 +156,62 @@ class CoreHost {
       });
       trace(`step action kind=${record.readUInt32LE(P.rKind)} op=${record.readUInt32LE(P.rOp)} metadata=${length}`);
     }
+    const deferredReadOperations = new Set();
+    for (let index = 0; index < actions.length; index += 1) {
+      const action = actions[index];
+      if (action.kind !== A.writeData) continue;
+      const read = actions.slice(index + 1).find((pending) => pending.kind === A.readHeader);
+      if (!read || deferredReadOperations.has(read.op)) continue;
+      deferredReadOperations.add(read.op);
+      this.deferRead(read);
+      this.writeLifecycle.push('read_deferred');
+    }
     for (const action of actions) {
       if (this.closed) continue;
       if (action.kind === A.writeFrame || action.kind === A.writeData) await this.writeFrame(action);
     }
-    for (const action of actions) {
+    for (let index = 0; index < actions.length; index += 1) {
+      const action = actions[index];
       if (action.kind === A.writeFrame || action.kind === A.writeData) continue;
+      if (deferredReadOperations.has(action.op)) {
+        deferredReadOperations.delete(action.op);
+        continue;
+      }
       if (this.closed && ![A.sendResult, A.sendLocalDone, A.releaseBuffer].includes(action.kind)) continue;
       await this.action(action);
+      if (action.kind !== A.deliver) continue;
+      const submitQueued = this.pendingEvents.some((event) => event.kind === A.submitSend);
+      const nextHeader = submitQueued
+        ? actions.slice(index + 1).find((pending) => pending.kind === A.readHeader)
+        : undefined;
+      if (nextHeader) {
+        deferredReadOperations.add(nextHeader.op);
+        this.deferRead(nextHeader);
+      }
+      await this.serviceDeliveryRelease(action.op);
     }
+    if (this.deferPendingEventDrain === 0) await this.servicePendingEvents();
+  }
+
+  deferRead(action) {
+    if (this.deferredReadActions.some((pending) => pending.op === action.op)) return;
+    this.deferredReadActions.push(action);
+  }
+
+  async serviceDeliveryRelease(operation) {
+    const index = this.pendingEvents.findIndex((event) =>
+      event.kind === A.deliveryReleased && event.op === operation);
+    if (index < 0) throw new Error(`delivery ${operation} did not queue its release`);
+    const [event] = this.pendingEvents.splice(index, 1);
+    this.deferPendingEventDrain += 1;
+    try {
+      await this.step([event]);
+    } finally {
+      this.deferPendingEventDrain -= 1;
+    }
+  }
+
+  async servicePendingEvents() {
     while (this.pendingEvents.length) {
       const event = this.pendingEvents.shift();
       if (this.closed && event.kind !== A.deliveryReleased) continue;
@@ -189,7 +241,8 @@ class CoreHost {
       this.sentDataFrames.push(Buffer.from(frame));
     }
     if (frame.length < 12) throw new Error('short core frame write');
-    if (frame[2] === P.credit) this.credits.push(Buffer.from(frame));
+    const isCredit = frame[2] === P.credit;
+    if (isCredit) this.credits.push(Buffer.from(frame));
     if (isData && this.abortFirst && (frame[3] & P.first) !== 0 && (frame[3] & P.last) === 0) {
       await writeChunk(this.socket, frame.subarray(0, frame.length - 1));
       this.writeLifecycle.push('wire_truncated');
@@ -214,15 +267,20 @@ class CoreHost {
     }
     if (isData) {
       this.writeLifecycle.push('wire_written');
+      this.dataWireOperations.push(action.op);
       this.deferReadActions -= 1;
       const finalDataFrame = (frame[3] & P.last) !== 0;
-      if (finalDataFrame) await this.serviceEarlyCredit();
+      if (finalDataFrame) await this.serviceEarlyCredit(action.op);
       this.writeLifecycle.push('write_complete_submitted');
       await this.step([{ kind: A.writeComplete, op: action.op, meta: u32(frame.length) }]);
-      if (finalDataFrame) await this.serviceDeferredReads();
+      await this.serviceDeferredReads();
       return;
     }
     await this.step([{ kind: A.writeComplete, op: action.op, meta: u32(frame.length) }]);
+    if (isCredit) {
+      this.writtenCredits += 1;
+      this.maybeFinishFragmented();
+    }
   }
 
   async serviceDeferredReads() {
@@ -232,7 +290,7 @@ class CoreHost {
     }
   }
 
-  async serviceEarlyCredit() {
+  async serviceEarlyCredit(operation) {
     const action = this.deferredReadActions.shift();
     if (!action) return;
     if (action.kind !== A.readHeader) {
@@ -246,10 +304,15 @@ class CoreHost {
       return;
     }
     this.frame = Buffer.from(header);
+    const receivedCreditCount = this.receivedCredits.length;
     this.deferReadActions += 1;
     this.allowCreditBody = true;
     try {
       await this.step([{ kind: A.metadata, op: action.op, meta: header }]);
+      if (this.receivedCredits.length !== receivedCreditCount + 1) {
+        throw new Error('early CREDIT header did not produce one complete CREDIT');
+      }
+      this.earlyCreditOperations.push(operation);
     } finally {
       this.allowCreditBody = false;
       this.deferReadActions -= 1;
@@ -262,7 +325,7 @@ class CoreHost {
           action.meta.length >= 4 && action.meta.readUInt32LE(0) === 8) {
         this.allowCreditBody = false;
       } else {
-        this.deferredReadActions.push(action);
+        this.deferRead(action);
         this.writeLifecycle.push('read_deferred');
         return;
       }
@@ -361,6 +424,7 @@ class CoreHost {
         this.releaseHandles.push({ slot, generation });
       }
       this.releases += 1;
+      this.maybeFinishFragmented();
       return;
     }
     if (action.kind === A.sendLocalDone) {
@@ -368,6 +432,7 @@ class CoreHost {
       if (action.meta.length < 4) throw new Error('Node local completion omitted its result');
       this.sendLocalDone.push({ operation: action.op, result: action.meta.readUInt32LE(0) });
       this.sendLifecycle.push('local_done');
+      this.maybeFinishFragmented();
       return;
     }
     if (action.kind === A.sendResult) {
@@ -398,6 +463,15 @@ class CoreHost {
       return { slot, gen: next };
     }
     throw new Error('payload buffer slots exhausted');
+  }
+
+  maybeFinishFragmented() {
+    if (!this.fragmented || this.finishing || this.receivedCredits.length !== 1 ||
+        this.writtenCredits !== 1 || this.sendLocalDone.length !== 1 ||
+        this.sendReleaseHandles.length !== 1 || this.deliveries.length !== 1 ||
+        this.sentDataFrames.length !== 2 || this.buffers.size !== 0) return;
+    this.finishing = true;
+    this.socket.end();
   }
 
   async run() {
@@ -486,4 +560,4 @@ const host = new CoreHost(
 );
 host.init();
 await host.run();
-process.stdout.write(`${JSON.stringify({ deliveries: host.deliveries, credits: host.credits.map((frame) => frame.toString('base64')), receivedCredits: host.receivedCredits.map((frame) => frame.toString('base64')), releases: host.releases, allocations: host.allocations, releaseHandles: host.releaseHandles, dataFrames: host.dataFrames.map((frame) => frame.toString('base64')), sentDataFrames: host.sentDataFrames.map((frame) => frame.toString('base64')), sendAccepted: host.sendAccepted, sendLocalDone: host.sendLocalDone, sendReleaseHandles: host.sendReleaseHandles, sendLifecycle: host.sendLifecycle, writeLifecycle: host.writeLifecycle, liveBuffers: host.buffers.size })}\n`);
+process.stdout.write(`${JSON.stringify({ deliveries: host.deliveries, credits: host.credits.map((frame) => frame.toString('base64')), receivedCredits: host.receivedCredits.map((frame) => frame.toString('base64')), releases: host.releases, allocations: host.allocations, releaseHandles: host.releaseHandles, dataFrames: host.dataFrames.map((frame) => frame.toString('base64')), sentDataFrames: host.sentDataFrames.map((frame) => frame.toString('base64')), dataWireOperations: host.dataWireOperations, earlyCreditOperations: host.earlyCreditOperations, sendAccepted: host.sendAccepted, sendLocalDone: host.sendLocalDone, sendReleaseHandles: host.sendReleaseHandles, sendLifecycle: host.sendLifecycle, writeLifecycle: host.writeLifecycle, liveBuffers: host.buffers.size })}\n`);

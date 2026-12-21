@@ -1,39 +1,25 @@
 # Plecto
 
-Plecto is a brokerless peer messaging library. Its Go API sends and receives multipart messages over a caller-provided
-`net.Conn`. The caller owns connection setup and peer authorization.
+Plecto is a brokerless peer messaging library. A `Node` accepts caller-authorized peers, routes messages by channel,
+and sends to selected peers. The caller supplies a `net.Conn` for each attachment.
 
 ```go
-package main
-
-import (
-	"context"
-	"net"
-
-	"github.com/plectohq/plecto"
-)
-
-func exchange(ctx context.Context, netConn net.Conn) error {
-	conn, err := plecto.NewConn(ctx, netConn, plecto.Config{Channel: "control"})
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	if err := conn.Send(ctx, []byte("hello")); err != nil {
-		return err
-	}
-	delivery, err := conn.Receive(ctx)
-	if err != nil {
-		return err
-	}
-	defer delivery.Release()
-	return nil
+node, err := plecto.NewNode(plecto.Config{Channels: []plecto.ChannelConfig{{Name: "control"}}})
+if err != nil {
+	return err
 }
+defer node.Close()
+
+peer, err := node.Attach(ctx, netConn)
+if err != nil {
+	return err
+}
+_ = peer
 ```
 
-See [`examples/controller`](examples/controller) for a runnable controller and worker example, and
-[`docs/wire-0.1.md`](docs/wire-0.1.md) for the experimental wire protocol.
+For a single connection without Node peer routing, use `NewConn`. The controller and worker example is in
+[`examples/controller`](examples/controller). See [`docs/wire-0.1.md`](docs/wire-0.1.md) for the experimental wire
+protocol.
 
 Run the tests with:
 

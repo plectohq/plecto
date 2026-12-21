@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -19,89 +20,37 @@ import (
 	"github.com/plectohq/plecto"
 )
 
-func config() plecto.Config {
-	// Control uses the default channel; previews get a window of one message so one held preview is felt.
-	return plecto.Config{Channel: "control",
-		Channels: []plecto.ChannelConfig{{Name: "preview", WindowBytes: 1 << 20, WindowMessages: 1}}}
-}
-
-// authorize is the caller's decision about who may attach. Plecto never infers identity from a
-// channel name or address; this example accepts loopback peers only.
-func authorize(nc net.Conn) bool {
-	host, _, err := net.SplitHostPort(nc.RemoteAddr().String())
-	ip := net.ParseIP(host)
-	return err == nil && ip != nil && ip.IsLoopback()
-}
-
 // Report is what a run observed.
 type Report struct {
 	Previews map[string]int   // previews each worker received
 	Refused  []string         // workers still refused when the controller stopped retrying the second preview
-	Replies  map[string][]int // control ids in arrival order; all arrive while the stalled worker still holds its preview
+	Replies  map[string][]int // control ids in arrival order, all received while the stalled worker still holds its preview
 }
 
-// worker consumes previews (holding its first one until stall closes, if stall is set) and answers
-// each control command after a delay that shrinks with the id, so replies overtake each other.
-func worker(ctx context.Context, addr, name string, stall <-chan struct{}, got chan<- string) error {
-	nc, err := net.Dial("tcp", addr)
-	if err != nil {
-		return err
-	}
-	w, err := plecto.NewConn(ctx, nc, config())
-	if err != nil {
-		return err
-	}
-	go func() { <-ctx.Done(); _ = w.Close() }()
-	go func() {
-		for first := true; ; first = false {
-			d, err := w.Channel("preview").Receive(ctx)
-			if err != nil {
-				return
-			}
-			got <- name
-			if first && stall != nil {
-				<-stall
-			}
-			d.Release()
-		}
-	}()
-	go func() {
-		for {
-			d, err := w.Channel("control").Receive(ctx)
-			if err != nil {
-				return
-			}
-			id, _ := strconv.Atoi(string(d.Parts()[0]))
-			d.Release()
-			go func() {
-				time.Sleep(time.Duration(4-id) * 60 * time.Millisecond)
-				_ = w.Channel("control").Send(ctx, []byte(strconv.Itoa(id)))
-			}()
-		}
-	}()
-	return nil
-}
-
-// sendPreview sends msg to peers. Peers refused with SendWouldBlock are retried, and only they, whenever
-// Writable says room may have appeared. It stops when ctx ends and returns the peers still refused.
-func sendPreview(ctx context.Context, ch *plecto.NodeChannel, peers []*plecto.Peer, msg []byte) ([]*plecto.Peer, error) {
+// send sends msg to peers on one channel. Peers refused with SendWouldBlock are retried, and only they, whenever
+// Writable says room may have appeared. It stops when ctx ends. It returns the peers that did not get
+// the message (refused, or not reached before an error), so a caller's retry never repeats an accepted send.
+func send(ctx context.Context, ch *plecto.NodeChannel, peers []*plecto.Peer, msg []byte) ([]*plecto.Peer, error) {
 	for len(peers) > 0 {
 		wait, err := ch.Writable(peers) // taken before TrySend, so a change in between is not missed
 		if err != nil {
 			return peers, err
 		}
-		st, err := ch.TrySend(ctx, peers, msg)
-		if err != nil {
-			return peers, nil
+		st, sendErr := ch.TrySend(ctx, peers, msg) // a context error mid-pass still returns who was reached
+		if st == nil && sendErr != nil {
+			return peers, sendErr // refused before anything was sent
 		}
-		var refused []*plecto.Peer
+		var pending []*plecto.Peer
 		for i, s := range st {
-			if s == plecto.SendWouldBlock {
-				refused = append(refused, peers[i])
+			if s == plecto.SendWouldBlock || s == plecto.SendCanceled {
+				pending = append(pending, peers[i])
 			}
 		}
-		if peers = refused; len(peers) > 0 && wait(ctx) != nil {
-			return peers, nil // woke because the context ended; a wake is advice, not admission
+		if peers = pending; sendErr != nil || len(peers) == 0 {
+			return peers, sendErr
+		}
+		if err := wait(ctx); err != nil { // a wake is advice, not admission: loop and try again
+			return peers, err
 		}
 	}
 	return nil, nil
@@ -129,21 +78,8 @@ func run(ctx context.Context) (*Report, error) {
 		if name == "stalled" {
 			hold = stall
 		}
-		joined := make(chan error, 1) // the worker's negotiation finishes only once we Attach it
-		go func() { joined <- worker(wctx, ln.Addr().String(), name, hold, got) }()
-		nc, err := ln.Accept()
+		p, err := attach(wctx, ln, node, name, hold, got)
 		if err != nil {
-			return nil, err
-		}
-		if !authorize(nc) {
-			_ = nc.Close()
-			return nil, fmt.Errorf("%s refused by authorize", nc.RemoteAddr())
-		}
-		p, err := node.Attach(ctx, nc)
-		if err != nil {
-			return nil, err
-		}
-		if err := <-joined; err != nil {
 			return nil, err
 		}
 		peers, names[p.Generation()] = append(peers, p), name
@@ -156,15 +92,15 @@ func run(ctx context.Context) (*Report, error) {
 	}
 
 	preview, msg := node.Channel("preview"), make([]byte, 256<<10)
-	if _, err := sendPreview(ctx, preview, peers, msg); err != nil { // everyone has room for one
+	if _, err := send(ctx, preview, peers, msg); err != nil { // everyone has room for one
 		return nil, err
 	}
 	count(3)
 	rctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	refused, err := sendPreview(rctx, preview, peers, msg) // the stalled worker cannot take a second one
+	refused, err := send(rctx, preview, peers, msg) // the stalled worker cannot take a second one
 	cancel()
-	if err != nil {
-		return nil, err
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("second preview: %v", err) // giving up at the deadline is the expected end
 	}
 	for _, p := range refused {
 		rep.Refused = append(rep.Refused, names[p.Generation()])
@@ -173,14 +109,8 @@ func run(ctx context.Context) (*Report, error) {
 
 	// Control still flows to every worker, including the stalled one, and replies come back out of order.
 	for id := 1; id <= 3; id++ {
-		st, err := node.Channel("control").TrySend(ctx, peers, []byte(strconv.Itoa(id)))
-		if err != nil {
-			return nil, err
-		}
-		for _, s := range st {
-			if s != plecto.SendAccepted {
-				return nil, fmt.Errorf("control %d: %v", id, s)
-			}
+		if left, err := send(ctx, node.Channel("control"), peers, []byte(strconv.Itoa(id))); err != nil || len(left) > 0 {
+			return nil, fmt.Errorf("control %d: %d peers unreached, %v", id, len(left), err)
 		}
 	}
 	for range 9 {
@@ -195,7 +125,7 @@ func run(ctx context.Context) (*Report, error) {
 	}
 
 	close(stall) // the stalled worker releases its preview; the retry reaches it, and only it
-	if refused, err = sendPreview(ctx, preview, refused, msg); err != nil || len(refused) > 0 {
+	if refused, err = send(ctx, preview, refused, msg); err != nil || len(refused) > 0 {
 		return nil, fmt.Errorf("retry: %v, still refused %d", err, len(refused))
 	}
 	count(1)

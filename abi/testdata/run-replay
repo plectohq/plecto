@@ -24,3 +24,25 @@ cp "$project/abi/testdata/replay.go" "$scratch/replay.go"
 for variant in plain sanitized; do
   go -C "$scratch" run replay.go "$scratch/native-replay-$variant"
 done
+
+# The same scenarios run again against the generated core in Node (V8), and each scenario's normalized trace must
+# match the native one byte for byte. replay.go stays the driver. Only the process it drives changes.
+node_runner="$scratch/node-runner"
+printf '#!/bin/bash\nexec node %q %q\n' "$project/abi/testdata/replay.mjs" "$project/internal/coregen/core.wasm" >"$node_runner"
+chmod +x "$node_runner"
+go -C "$scratch" build -o "$scratch/replay-driver" replay.go
+list="$scratch/scenarios.txt"
+PLECTO_REPLAY_LIST=1 "$scratch/replay-driver" "$scratch/native-replay-plain" >"$list"
+count=0
+while IFS= read -r name; do
+  PLECTO_REPLAY_ONLY="$name" PLECTO_REPLAY_TRACE_OUT="$scratch/trace-native.json" \
+    "$scratch/replay-driver" "$scratch/native-replay-plain" >/dev/null
+  PLECTO_REPLAY_ONLY="$name" PLECTO_REPLAY_TRACE_OUT="$scratch/trace-node.json" \
+    "$scratch/replay-driver" "$node_runner" >/dev/null
+  if ! cmp -s "$scratch/trace-native.json" "$scratch/trace-node.json"; then
+    echo "FAIL native and V8 traces differ: $name" >&2
+    exit 1
+  fi
+  count=$((count + 1))
+done <"$list"
+echo "V8 traces match native for $count scenarios"

@@ -69,6 +69,9 @@ type Config struct {
 	// at most 32. A channel that may be held for a long time should use a window of one message,
 	// because a second queued message would block frames behind it in the byte stream.
 	Channels []ChannelConfig
+	// MaxPeers is the most peers a Node holds at once, counting attaches in progress. Only NewNode
+	// uses it. Default 32, at most 1024.
+	MaxPeers int
 	// NegotiationTimeout bounds the handshake. Default 10 seconds, at most one hour.
 	NegotiationTimeout time.Duration
 	// AssemblyTimeout bounds receipt of one message, first frame to last. Default 10 seconds, at most one hour.

@@ -2,6 +2,7 @@ package plecto
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 )
@@ -9,18 +10,34 @@ import (
 // nodeQueue is how many received messages a Node holds per channel before its forwarders wait.
 const nodeQueue = 4
 
+// maxNodeInboundBytes caps the receive payload a Node reserves across all its peers, counting
+// peers that are still negotiating. A peer reserves the sum of its channels' WindowBytes, which
+// bounds everything it can hold: messages being assembled, queued in the Node and handed out but
+// not released. Not counted: per-message metadata (at most 32 messages per peer), 8 MiB of send
+// buffer per peer (SendBufferBytes) and goroutine stacks, which MaxPeers bounds.
+var maxNodeInboundBytes uint64 = 256 << 20
+
+// ErrTooManyPeers reports that Attach would exceed MaxPeers or the Node's inbound byte limit.
+var ErrTooManyPeers = errors.New("plecto: too many peers")
+
 // Node owns the connections to many peers that share one channel manifest. The caller establishes
 // and authorizes each stream and passes it to Attach.
 type Node struct {
-	cfg    Config
-	names  []string
-	queues map[string]chan *Delivery
+	cfg      Config
+	names    []string
+	queues   map[string]chan *Delivery
+	maxPeers int
+	perPeer  uint64 // inbound payload bytes one peer reserves
+	ctx      context.Context
+	cancel   context.CancelFunc
 
-	mu      sync.Mutex
-	peers   []*Peer // ready peers in attach order
-	nextGen uint64
-	closed  chan struct{}
-	wg      sync.WaitGroup
+	mu       sync.Mutex
+	peers    []*Peer // ready peers in attach order
+	slots    int     // peers plus attaches in progress
+	reserved uint64  // perPeer times slots
+	nextGen  uint64
+	closed   chan struct{}
+	wg       sync.WaitGroup // forwarders and attaches in progress
 }
 
 // Peer is one live connection of a Node. A new Attach always makes a new Peer with a new
@@ -37,33 +54,74 @@ func NewNode(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: cfg, queues: make(map[string]chan *Delivery), closed: make(chan struct{})}
+	n := &Node{cfg: cfg, maxPeers: cfg.MaxPeers, queues: make(map[string]chan *Delivery), closed: make(chan struct{})}
+	if n.maxPeers == 0 {
+		n.maxPeers = 32
+	}
+	if n.maxPeers < 0 || n.maxPeers > 1024 {
+		return nil, errors.New("plecto: MaxPeers must be 1 to 1024")
+	}
 	for _, c := range chans {
 		n.names = append(n.names, c.Name)
 		n.queues[c.Name] = make(chan *Delivery, nodeQueue)
+		n.perPeer += uint64(c.WindowBytes)
 	}
+	if n.perPeer > maxNodeInboundBytes {
+		return nil, errors.New("plecto: one peer's receive windows exceed the Node's inbound limit")
+	}
+	n.ctx, n.cancel = context.WithCancel(context.Background())
 	return n, nil
 }
 
 // Attach negotiates over nc, which the caller has already connected and authorized, and returns
-// the new Peer once it is ready. It takes ownership of nc.
+// the new Peer once it is ready. It takes ownership of nc and closes it on every error. It fails
+// with ErrTooManyPeers, before touching nc's stream, when MaxPeers or the inbound byte limit would
+// be exceeded. Close cancels an Attach that is still negotiating and waits for it to return.
 func (n *Node) Attach(ctx context.Context, nc net.Conn) (*Peer, error) {
-	select {
-	case <-n.closed:
-		return nil, ErrClosed
-	default:
-	}
-	conn, err := NewConn(ctx, nc, n.cfg)
-	if err != nil {
-		return nil, err
+	if nc == nil {
+		return nil, errors.New("plecto: nil net.Conn")
 	}
 	n.mu.Lock()
+	var err error
 	select {
 	case <-n.closed:
-		n.mu.Unlock()
-		_ = conn.Close()
-		return nil, ErrClosed
+		err = ErrClosed
 	default:
+		if n.slots >= n.maxPeers || n.reserved+n.perPeer > maxNodeInboundBytes {
+			err = ErrTooManyPeers
+		}
+	}
+	if err != nil {
+		n.mu.Unlock()
+		_ = nc.Close()
+		return nil, err
+	}
+	n.slots++
+	n.reserved += n.perPeer
+	n.wg.Add(1)
+	n.mu.Unlock()
+	defer n.wg.Done()
+
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(n.ctx, cancel)()
+	conn, err := NewConn(actx, nc, n.cfg) // closes nc on error
+	n.mu.Lock()
+	if err == nil {
+		select {
+		case <-n.closed:
+			err = ErrClosed
+		default:
+		}
+	}
+	if err != nil {
+		n.slots--
+		n.reserved -= n.perPeer
+		n.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, err
 	}
 	n.nextGen++
 	p := &Peer{gen: n.nextGen, conn: conn}
@@ -103,6 +161,8 @@ func (n *Node) forgetWhenLost(p *Peer) {
 	for i, x := range n.peers {
 		if x == p {
 			n.peers = append(n.peers[:i:i], n.peers[i+1:]...)
+			n.slots--
+			n.reserved -= n.perPeer
 			break
 		}
 	}
@@ -162,6 +222,7 @@ func (n *Node) Close() error {
 	default:
 		close(n.closed)
 	}
+	n.cancel()
 	peers := append([]*Peer(nil), n.peers...)
 	n.mu.Unlock()
 	for _, p := range peers {

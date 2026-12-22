@@ -267,7 +267,7 @@ func TestNodeTrySendPhysicalCap(t *testing.T) {
 	var blocks []*blockConn
 	for range 6 {
 		p, _, bc := attachBlockable(t, ctx, n, ln, cfg)
-		close(bc.block) // each peer's owner blocks in its first write
+		close(bc.block) // each peer's writer blocks in its first write
 		peers, blocks = append(peers, p), append(blocks, bc)
 	}
 	ch := n.Channel("control")
@@ -340,7 +340,7 @@ func blockedNode(t *testing.T, peers int) (*Node, []*Peer, []*blockConn, *atomic
 	var bcs []*blockConn
 	for range peers {
 		p, _, bc := attachBlockable(t, ctx, n, ln, cfg)
-		close(bc.block) // the peer's owner blocks in its first write
+		close(bc.block) // the peer's writer blocks in its first write
 		ps, bcs = append(ps, p), append(bcs, bc)
 	}
 	return n, ps, bcs, freed
@@ -668,7 +668,7 @@ func TestNodeWritableWakesWhenBlockedWriteEnds(t *testing.T) {
 	defer cancel()
 	p, w, bc := attachBlockable(t, ctx, n, ln, cfg)
 	ch := n.Channel("control")
-	close(bc.block) // the owner blocks in the write of the first message
+	close(bc.block) // the write of the first message blocks
 	if st, err := ch.TrySend(ctx, []*Peer{p}, []byte("a")); err != nil || st[0] != SendAccepted {
 		t.Fatalf("first send: %v %v", st, err)
 	}
@@ -684,13 +684,13 @@ func TestNodeWritableWakesWhenBlockedWriteEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	if st, err := ch.TrySend(ctx, []*Peer{p}, []byte("b")); err != nil || st[0] != SendWouldBlock {
-		t.Fatalf("send while the owner is blocked: %v %v", st, err)
+		t.Fatalf("send while the write is blocked: %v %v", st, err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- wait(ctx) }()
 	select {
 	case <-done:
-		t.Fatal("the waiter returned while the owner was still blocked")
+		t.Fatal("the waiter returned while the write was still blocked")
 	case <-time.After(200 * time.Millisecond):
 	}
 	close(bc.release)

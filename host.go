@@ -15,9 +15,10 @@ import (
 )
 
 // This file is the host for the generated reference core. One owner goroutine (run) holds
-// the core, because the core is not safe for concurrent use. One reader goroutine (readLoop)
-// performs the blocking reads the core asks for. Writes run on the owner, so a read
-// completion is never handled while a frame write is half done.
+// the core, because the core is not safe for concurrent use. A reader goroutine (readLoop) and a
+// writer goroutine (writeLoop) perform the blocking reads and writes the core asks for, one of
+// each at a time. The owner never blocks on the stream, so it keeps reading while a write waits
+// for the peer to read, which the peer may only do once its own write has been read.
 
 const (
 	receiveSlots    = 32 // slots 0-31 hold inbound buffers, 32-63 hold outbound buffers
@@ -279,7 +280,7 @@ type readState struct {
 	offset              uint32
 }
 
-type readResult struct {
+type ioResult struct {
 	n   int
 	err error
 }
@@ -295,7 +296,11 @@ type owner struct {
 	cur       *readState
 	readBusy  bool
 	reqs      chan []byte
-	readDone  chan readResult
+	readDone  chan ioResult
+	writeBusy bool
+	writeOp   uint32 // operation of the frame the writer holds
+	frames    chan []byte
+	writeDone chan ioResult
 	buffers   map[uint64][]byte
 	owners    map[uint64]*sendReq // outbound copies, by buffer handle, whose bytes are charged to the budget
 	slotUsed  [abi.MaxConnections]bool
@@ -355,7 +360,8 @@ func (c *Conn) initOwner() error {
 		return fmt.Errorf("plecto: core rejected the configuration (%d)", status)
 	}
 	c.owner = owner{
-		core: core, started: time.Now(), reqs: make(chan []byte, 1), readDone: make(chan readResult, 1),
+		core: core, started: time.Now(), reqs: make(chan []byte, 1), readDone: make(chan ioResult, 1),
+		frames: make(chan []byte, 1), writeDone: make(chan ioResult, 1),
 		buffers: make(map[uint64][]byte), owners: make(map[uint64]*sendReq), inflight: make(map[uint32]*sendReq),
 		results: make(map[uint32]sendResult), timers: make(map[uint64]*time.Timer),
 	}
@@ -373,6 +379,8 @@ func (c *Conn) run() {
 			c.onCommand(cmd)
 		case r := <-c.readDone:
 			c.onRead(r)
+		case r := <-c.writeDone:
+			c.onWrite(r)
 		case <-c.wake:
 			c.moved = true
 		}
@@ -388,7 +396,24 @@ func (c *Conn) readLoop() {
 		case buf := <-c.reqs:
 			n, err := io.ReadFull(c.nc, buf)
 			select {
-			case c.readDone <- readResult{n: n, err: err}:
+			case c.readDone <- ioResult{n: n, err: err}:
+			case <-c.done:
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
+// writeLoop performs the one outstanding write the owner requests. Closing the stream unblocks it.
+func (c *Conn) writeLoop() {
+	for {
+		select {
+		case frame := <-c.frames:
+			n, err := c.nc.Write(frame)
+			select {
+			case c.writeDone <- ioResult{n: n, err: err}:
 			case <-c.done:
 				return
 			}
@@ -427,7 +452,7 @@ func (c *Conn) onCommand(cmd command) {
 	}
 }
 
-func (c *Conn) onRead(r readResult) {
+func (c *Conn) onRead(r ioResult) {
 	cr := c.cur
 	c.cur, c.readBusy = nil, false
 	payload := cr.act.kind == abi.ActionReadPayload
@@ -462,7 +487,7 @@ func (c *Conn) onRead(r readResult) {
 
 // readCloseReason maps a failed read to a transport_closed reason. EOF with no bytes at a
 // frame boundary is a clean close; the core reports truncation if negotiation was unfinished.
-func readCloseReason(r readResult, cr *readState) uint32 {
+func readCloseReason(r ioResult, cr *readState) uint32 {
 	switch {
 	case errors.Is(r.err, io.EOF) && cr.act.kind == abi.ActionReadHeader:
 		return abi.CloseEof
@@ -473,7 +498,7 @@ func readCloseReason(r readResult, cr *readState) uint32 {
 }
 
 // beginClose stops new I/O and closes the stream. The core hears of the closure once the
-// reader has settled. cause, if given, is the error to report instead of the reason's.
+// reader and writer have settled. cause, if given, is the error to report instead of the reason's.
 func (c *Conn) beginClose(reason uint32, cause ...error) {
 	if c.closing {
 		return
@@ -527,7 +552,7 @@ func (c *Conn) pump() {
 	c.dropCanceled()
 	for {
 		switch {
-		case c.closing && !c.readBusy && !c.closeSent:
+		case c.closing && !c.readBusy && !c.writeBusy && !c.closeSent:
 			c.closeSent = true
 			if c.dead {
 				c.markSettled(c.cause)
@@ -539,7 +564,7 @@ func (c *Conn) pump() {
 			c.events = c.events[1:]
 			c.moved = true
 			c.step(ev)
-		case len(c.writes) > 0:
+		case len(c.writes) > 0 && !c.writeBusy:
 			// Between two frames, take a waiting command and offer waiting sends, so that a small message
 			// does not wait for the rest of a large one.
 			select {
@@ -552,10 +577,7 @@ func (c *Conn) pump() {
 			}
 			a := c.writes[0]
 			c.writes = c.writes[1:]
-			c.doWrite(a)
-			for _, ch := range c.chans {
-				ch.tried = false // the write may have freed what an earlier offer was refused for
-			}
+			c.startWrite(a)
 		case c.admit():
 		default:
 			if c.moved {
@@ -563,7 +585,7 @@ func (c *Conn) pump() {
 				c.rdy.fire()
 			}
 			c.kickRead()
-			if c.closing && !c.readBusy && !c.closeSent {
+			if c.closing && !c.readBusy && !c.writeBusy && !c.closeSent {
 				continue // kickRead hit a fatal error
 			}
 			return
@@ -716,7 +738,7 @@ func (c *Conn) deliver(a action) {
 	}
 }
 
-func (c *Conn) doWrite(a action) {
+func (c *Conn) startWrite(a action) {
 	frame := a.meta
 	if a.kind == abi.ActionWriteDataFrame {
 		le := binary.LittleEndian
@@ -736,12 +758,21 @@ func (c *Conn) doWrite(a action) {
 	if c.closing || len(frame) == 0 {
 		return
 	}
-	n, err := c.nc.Write(frame)
-	if err != nil {
-		c.beginClose(abi.CloseWriteError, fmt.Errorf("plecto: write: %w", err))
+	c.writeOp, c.writeBusy = a.op, true
+	c.frames <- frame
+}
+
+func (c *Conn) onWrite(r ioResult) {
+	c.writeBusy = false
+	c.moved = true // the core may admit now what it refused during this write
+	if c.closing {
 		return
 	}
-	c.step(event{kind: abi.EventWriteComplete, op: a.op, meta: u32(uint32(n))})
+	if r.err != nil {
+		c.beginClose(abi.CloseWriteError, fmt.Errorf("plecto: write: %w", r.err))
+		return
+	}
+	c.step(event{kind: abi.EventWriteComplete, op: c.writeOp, meta: u32(uint32(r.n))})
 }
 
 // kickRead starts the next read the core asked for, if the reader is idle.
@@ -818,8 +849,7 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	}
 	// The core holds two messages and alternates them, which only helps if they are on different channels.
 	if c.sending(ch) {
-		if r.admitted != nil {
-			c.moved = true
+		if r.admitted != nil { // no readiness notice: the send in the way fires one when it finishes
 			return c.refuseTry(ch, r, errWouldBlock)
 		}
 		ch.tried = true
@@ -864,7 +894,6 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	switch res.reason {
 	case reasonNotReady, reasonBusy, reasonCredit:
 		if r.admitted != nil {
-			c.moved = c.moved || res.reason == reasonBusy // a queued frame of ours is in the way
 			return c.refuseTry(ch, r, errWouldBlock)
 		}
 		ch.tried = true // wait for credit or queue room, then retry

@@ -138,6 +138,55 @@ func TestPeerCloseGivesEOF(t *testing.T) {
 	noErr(t, a.Close())
 }
 
+// net.Pipe has no buffer: a Write returns only once the far side reads it. Both ends write at the
+// same time, during negotiation and again while each sends to the other, so each must keep reading
+// while its own write is waiting.
+func TestConnsOverUnbufferedPipe(t *testing.T) {
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	nc1, nc2 := net.Pipe()
+	ends := make([]*plecto.Conn, 2)
+	errs := make(chan error, 2)
+	for i, nc := range []net.Conn{nc1, nc2} {
+		go func() {
+			var err error
+			ends[i], err = plecto.NewConn(ctx, nc, plecto.Config{Channel: "c"})
+			errs <- err
+		}()
+	}
+	for range ends {
+		noErr(t, <-errs)
+	}
+
+	msg := bytes.Repeat([]byte{7}, 100<<10) // several frames
+	for _, c := range ends {
+		go func() { errs <- c.Send(ctx, msg) }()
+		go func() {
+			d, err := c.Receive(ctx)
+			if err == nil {
+				if !bytes.Equal(d.Parts()[0], msg) {
+					err = errors.New("payload differs")
+				}
+				d.Release()
+			}
+			errs <- err
+		}()
+	}
+	for range 4 {
+		noErr(t, <-errs)
+	}
+
+	for _, c := range ends {
+		noErr(t, c.Close())
+	}
+	for deadline := time.Now().Add(2 * time.Second); runtime.NumGoroutine() > before; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines grew from %d to %d", before, runtime.NumGoroutine())
+		}
+	}
+}
+
 func TestInvalidConfigClosesConn(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c2.Close()

@@ -828,6 +828,11 @@ func (c *Conn) onWrite(r ioResult) {
 	c.writeBusy = false
 	c.moved = true // the core may admit now what it refused during this write
 	if c.closing {
+		// A successful write still counts: the peer may have closed only after reading all of it.
+		// dispatch drops any new I/O the core asks for.
+		if r.err == nil {
+			c.step(event{kind: abi.EventWriteComplete, op: c.writeOp, meta: u32(uint32(r.n))})
+		}
 		return
 	}
 	if r.err != nil {

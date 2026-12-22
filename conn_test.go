@@ -1165,3 +1165,51 @@ func TestTrySendStatusAcrossClose(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+// closeGate holds back the return of the DATA Write until its Conn closes the stream.
+type closeGate struct {
+	net.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (g *closeGate) Write(p []byte) (int, error) {
+	n, err := g.Conn.Write(p)
+	if err == nil && len(p) > 2 && p[2] == 4 {
+		<-g.closed
+	}
+	return n, err
+}
+
+func (g *closeGate) Close() error {
+	g.once.Do(func() { close(g.closed) })
+	return g.Conn.Close()
+}
+
+// A peer may read a whole message and close before the local Write returns. The Send succeeded.
+func TestCompletedSendSurvivesPeerClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testCtx(t), 5*time.Second)
+	defer cancel()
+	rawA, rawB := net.Pipe()
+	gate := &closeGate{Conn: rawA, closed: make(chan struct{})}
+	cfg := plecto.Config{Channel: "c"}
+	var a *plecto.Conn
+	errs := make(chan error, 1)
+	go func() {
+		var err error
+		a, err = plecto.NewConn(ctx, gate, cfg)
+		errs <- err
+	}()
+	b, err := plecto.NewConn(ctx, rawB, cfg)
+	noErr(t, <-errs)
+	noErr(t, err)
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
+
+	go func() { errs <- a.Send(ctx, []byte("complete")) }()
+	d, err := b.Receive(ctx)
+	noErr(t, err)
+	wantBytes(t, []byte("complete"), d.Parts()[0])
+	noErr(t, b.Close()) // the sender reads EOF and closes, which lets the Write return
+	noErr(t, <-errs)
+}

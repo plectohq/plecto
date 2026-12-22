@@ -1,0 +1,10 @@
+{
+  "name": "plecto",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Brokerless peer messaging over caller-provided streams",
+  "type": "module",
+  "exports": "./js/node.mjs",
+  "files": ["js/", "internal/coregen/core.wasm"],
+  "engines": { "node": ">=18" }
+}

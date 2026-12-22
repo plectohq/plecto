@@ -124,8 +124,8 @@ func TestPackedJavaScriptPackage(t *testing.T) {
 	noErr(t, replacement.Close())
 	t.Log("closed replacement")
 	got := <-done
-	for _, milestone := range []string{"<nil>: peer0 closed\n", "replacement ready\n", "peer1 done eof:",
-		"replacement done ", "ok\n"} {
+	for _, milestone := range []string{"<nil>: peer0 done ", "peer0 closed\n", "replacement ready\n",
+		"peer1 done eof:", "replacement done ", "ok\n"} {
 		if !strings.Contains(got, milestone) {
 			t.Fatalf("consumer output lacks %q: %s", milestone, got)
 		}

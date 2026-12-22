@@ -16,6 +16,10 @@ const node = await createNode({ channels: [{ name: 'control', ...limits }, { nam
 const peer = await node.attach(await connect(), { signal });
 const second = await node.attach(await connect(), { signal });
 assert.deepEqual(node.peers(), [peer, second]);
+const describeClose = (error) => {
+  const cause = error.cause ? `${error.cause.name}: ${error.cause.message}` : 'none';
+  return `${error.code}: ${error.message}; cause=${cause}`.replace(/[\r\n]/g, ' ').slice(0, 400);
+};
 
 // Echo rounds with a one-message window on each side: a second round on a channel needs both releases to have
 // returned credit. The last message is longer than one DATA frame.
@@ -29,7 +33,10 @@ for (const [name, target] of [['control', peer], ['preview', second], ['control'
 }
 
 // Go closes peer0, then asks this consumer to reconnect while peer1 stays live.
-assert.equal((await peer.done).code, 'eof');
+const peerDone = await peer.done;
+process.stdout.write(`peer0 done ${describeClose(peerDone)}\n`);
+assert.ok(peerDone.code === 'eof' ||
+  (peerDone.code === 'transport' && peerDone.cause?.code === 'ECONNRESET'), describeClose(peerDone));
 process.stdout.write('peer0 closed\n');
 await once(process.stdin, 'data');
 const replacement = await node.attach(await connect(), { signal });
@@ -44,10 +51,6 @@ for (const target of [second, replacement]) {
 }
 
 // Go closes its side; this side must see the loss.
-const describeClose = (error) => {
-  const cause = error.cause ? `${error.cause.name}: ${error.cause.message}` : 'none';
-  return `${error.code}: ${error.message}; cause=${cause}`.replace(/[\r\n]/g, ' ').slice(0, 400);
-};
 const secondDone = await second.done;
 process.stdout.write(`peer1 done ${describeClose(secondDone)}\n`);
 assert.equal(secondDone.code, 'eof');

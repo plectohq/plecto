@@ -17,29 +17,29 @@ export class Core {
   #generations = new Array(abi.MAX_CONNECTIONS).fill(0);
   #buffers = new Map();
 
-  // load instantiates the core and configures it for one connection slot with the given channels.
-  static async load({ channels, negotiationMicros, assemblyMicros }) {
+  // load instantiates the core and configures a bounded number of connection slots with the given channels.
+  static async load({ channels, maxPeers, negotiationMicros, assemblyMicros }) {
     const { instance } = await WebAssembly.instantiate(await readFile(wasmURL));
     const core = new Core();
     core.#exports = instance.exports;
     if (instance.exports.abi_version() !== abi.REVISION) throw new Error('plecto: core ABI revision mismatch');
-    core.#init(channels, negotiationMicros, assemblyMicros);
+    core.#init(channels, maxPeers, negotiationMicros, assemblyMicros);
     return core;
   }
 
-  #init(channels, negotiationMicros, assemblyMicros) {
+  #init(channels, maxPeers, negotiationMicros, assemblyMicros) {
     const names = channels.map((channel) => Buffer.from(channel.name, 'ascii'));
     const size = names.reduce((sum, name) => sum + abi.CONFIG_DECLARATION_SIZE + name.length, abi.CONFIG_SIZE);
     if (size > abi.CAPACITY_CONFIG) throw new Error('plecto: too many channels');
     const config = Buffer.alloc(size);
     const bytes = channels.reduce((sum, channel) => sum + channel.windowBytes, 0);
     const slots = channels.reduce((sum, channel) => sum + channel.windowMessages, 0);
-    config.writeUInt32LE(1, abi.CONFIG_CONNECTION_SLOTS);
+    config.writeUInt32LE(maxPeers, abi.CONFIG_CONNECTION_SLOTS);
     config.writeUInt32LE(channels.length, abi.CONFIG_DECLARATION_COUNT);
     config.writeUInt32LE(negotiationMicros, abi.CONFIG_NEGOTIATION_TIMEOUT_MICROS);
-    config.writeBigUInt64LE(BigInt(bytes), abi.CONFIG_RECEIVE_PAYLOAD_LOW);
-    config.writeBigUInt64LE(BigInt(slots), abi.CONFIG_RECEIVE_SLOTS_LOW);
-    config.writeBigUInt64LE(BigInt(slots * 512), abi.CONFIG_RECEIVE_METADATA_LOW);
+    config.writeBigUInt64LE(BigInt(bytes * maxPeers), abi.CONFIG_RECEIVE_PAYLOAD_LOW);
+    config.writeBigUInt64LE(BigInt(slots * maxPeers), abi.CONFIG_RECEIVE_SLOTS_LOW);
+    config.writeBigUInt64LE(BigInt(slots * 512 * maxPeers), abi.CONFIG_RECEIVE_METADATA_LOW);
     config.writeBigUInt64LE(BigInt(assemblyMicros), abi.CONFIG_ASSEMBLY_TIMEOUT_MICROS_LOW);
     let next = abi.CONFIG_SIZE;
     channels.forEach((channel, index) => {
@@ -90,6 +90,7 @@ export class Core {
       return {
         kind: records.readUInt32LE(at + abi.RECORD_KIND),
         op: records.readUInt32LE(at + abi.RECORD_OPERATION_ID),
+        slot: records.readUInt32LE(at + abi.RECORD_CONNECTION_SLOT),
         channel: records.readUInt32LE(at + abi.RECORD_LOCAL_CHANNEL_ID),
         meta: Buffer.from(output.subarray(offset, offset + length)),
       };
@@ -115,6 +116,8 @@ export class Core {
 
   // free drops a pinned buffer. Unknown handles are ignored.
   free(slot, generation) {
-    if (this.#buffers.delete(`${slot}/${generation}`)) this.#used[slot] = false;
+    if (!this.#buffers.delete(`${slot}/${generation}`)) return false;
+    this.#used[slot] = false;
+    return true;
   }
 }

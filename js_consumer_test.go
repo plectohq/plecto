@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,7 +24,9 @@ func TestPackedJavaScriptPackage(t *testing.T) {
 	defer cancel()
 	_, consumer := installPackage(ctx, t, "testdata/consumer.mjs")
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	address, err := net.ResolveTCPAddr("tcp", "127.0.0.1:0")
+	noErr(t, err)
+	ln, err := net.ListenTCP("tcp", address)
 	noErr(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	node, err := plecto.NewNode(plecto.Config{Channel: "control", WindowBytes: 64 << 10, WindowMessages: 1,
@@ -32,7 +36,9 @@ func TestPackedJavaScriptPackage(t *testing.T) {
 
 	done := make(chan string, 1)
 	consumer.Args = append(consumer.Args, fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
-	var output strings.Builder
+	var output safeOutput
+	stdin, err := consumer.StdinPipe()
+	noErr(t, err)
 	consumer.Stdout, consumer.Stderr = &output, &output
 	noErr(t, consumer.Start())
 	go func() {
@@ -46,14 +52,15 @@ func TestPackedJavaScriptPackage(t *testing.T) {
 			t.Fatalf("%s: %v\nconsumer: %s", step, err, <-done)
 		}
 	}
+	noErr(t, ln.SetDeadline(time.Now().Add(10*time.Second)))
 
-	nc, err := ln.Accept()
-	noErr(t, err)
-	peer, err := node.Attach(ctx, nc)
-	fail("attach", err)
-	spare, err := ln.Accept() // the stream the consumer's refused second attach destroys
-	noErr(t, err)
-	t.Cleanup(func() { _ = spare.Close() })
+	peers := make([]*plecto.Peer, 2)
+	for i := range peers {
+		nc, err := ln.Accept()
+		fail(fmt.Sprintf("accept %d", i), err)
+		peers[i], err = node.Attach(ctx, nc)
+		fail(fmt.Sprintf("attach %d", i), err)
+	}
 
 	// The consumer echoes each message on the channel it arrived on.
 	rounds := []struct {
@@ -65,20 +72,154 @@ func TestPackedJavaScriptPackage(t *testing.T) {
 		{"control", []byte("three")},
 		{"preview", bytes.Repeat([]byte("0123456789"), 5000)},
 	}
+	targets := []*plecto.Peer{peers[0], peers[1], peers[1], peers[0]}
 	for i, r := range rounds {
-		fail(fmt.Sprintf("send %d", i), peer.Channel(r.channel).Send(ctx, r.first, nil))
+		fail(fmt.Sprintf("send %d", i), targets[i].Channel(r.channel).Send(ctx, r.first, nil))
 		d, err := node.Channel(r.channel).Receive(ctx)
 		fail(fmt.Sprintf("receive %d", i), err)
 		p := d.Parts()
-		if d.Peer() != peer || len(p) != 2 || !bytes.Equal(p[0], r.first) || len(p[1]) != 0 {
+		if d.Peer() != targets[i] || len(p) != 2 || !bytes.Equal(p[0], r.first) || len(p[1]) != 0 {
 			t.Fatalf("round %d: got %d parts or wrong bytes", i, len(p))
 		}
 		d.Release()
 	}
-	noErr(t, peer.Close())
-	if got := <-done; got != "<nil>: ok\n" {
+	noErr(t, peers[0].Close())
+	select {
+	case <-time.After(2 * time.Second):
+		t.Fatalf("consumer did not observe peer0 close: %.4000s", output.String())
+	case <-func() chan struct{} {
+		ch := make(chan struct{})
+		go func() {
+			for !strings.Contains(output.String(), "peer0 closed") {
+				time.Sleep(time.Millisecond)
+			}
+			close(ch)
+		}()
+		return ch
+	}():
+	}
+	_, err = io.WriteString(stdin, "reconnect\n")
+	noErr(t, err)
+	noErr(t, stdin.Close())
+	nc, err := ln.Accept()
+	fail("accept replacement", err)
+	replacement, err := node.Attach(ctx, nc)
+	fail("attach replacement", err)
+	if replacement == peers[0] {
+		t.Fatal("replacement did not receive a fresh peer generation")
+	}
+	for _, peer := range []*plecto.Peer{peers[1], replacement} {
+		fail("send after reconnect", peer.Channel("control").Send(ctx, []byte("still-live"), nil))
+		d, err := node.Channel("control").Receive(ctx)
+		fail("receive after reconnect", err)
+		if d.Peer() != peer || !bytes.Equal(d.Parts()[0], []byte("still-live")) {
+			t.Fatal("wrong peer or payload after reconnect")
+		}
+		d.Release()
+	}
+	t.Log("closing peer1")
+	noErr(t, peers[1].Close())
+	t.Log("closed peer1")
+	t.Log("closing replacement")
+	noErr(t, replacement.Close())
+	t.Log("closed replacement")
+	got := <-done
+	for _, milestone := range []string{"<nil>: peer0 done ", "peer0 closed\n", "replacement ready\n",
+		"peer1 done eof:", "replacement done ", "ok\n"} {
+		if !strings.Contains(got, milestone) {
+			t.Fatalf("consumer output lacks %q: %s", milestone, got)
+		}
+	}
+}
+
+func TestPackedJavaScriptCrossPeerOutboundWake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, consumer := installPackage(ctx, t, "testdata/one-handle-wakeup.mjs")
+
+	address, err := net.ResolveTCPAddr("tcp", "127.0.0.1:0")
+	noErr(t, err)
+	ln, err := net.ListenTCP("tcp", address)
+	noErr(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	node, err := plecto.NewNode(plecto.Config{Channel: "control", WindowBytes: 64 << 10, WindowMessages: 1,
+		MaxPeers: 2})
+	noErr(t, err)
+	t.Cleanup(func() { _ = node.Close() })
+
+	done := make(chan string, 1)
+	consumer.Args = append(consumer.Args, fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
+	var output safeOutput
+	consumer.Stdout, consumer.Stderr = &output, &output
+	noErr(t, consumer.Start())
+	go func() {
+		err := consumer.Wait()
+		done <- fmt.Sprintf("%v: %.4000s", err, output.String())
+		cancel()
+	}()
+	fail := func(step string, err error) {
+		if err != nil {
+			cancel()
+			t.Fatalf("%s: %v\nconsumer: %s", step, err, <-done)
+		}
+	}
+	noErr(t, ln.SetDeadline(time.Now().Add(10*time.Second)))
+
+	peers := make([]*plecto.Peer, 2)
+	for i := range peers {
+		nc, err := ln.Accept()
+		fail(fmt.Sprintf("accept %d", i), err)
+		peers[i], err = node.Attach(ctx, nc)
+		fail(fmt.Sprintf("attach %d", i), err)
+	}
+
+	expected := map[string]struct{}{"from-a": {}, "from-b": {}}
+	seenPeers := make(map[*plecto.Peer]struct{}, 2)
+	for range 2 {
+		delivery, err := node.Channel("control").Receive(ctx)
+		fail("receive", err)
+		parts := delivery.Parts()
+		if len(parts) != 1 {
+			t.Fatalf("received %d payload parts", len(parts))
+		}
+		value := string(parts[0])
+		if _, exists := expected[value]; !exists {
+			t.Fatalf("received unexpected payload %q", value)
+		}
+		delete(expected, value)
+		if _, exists := seenPeers[delivery.Peer()]; exists {
+			t.Fatalf("both payloads arrived from peer %p", delivery.Peer())
+		}
+		seenPeers[delivery.Peer()] = struct{}{}
+		delivery.Release()
+	}
+	if len(expected) != 0 || len(seenPeers) != 2 {
+		t.Fatalf("received %d expected payloads from %d peers, want 2 from 2 peers",
+			2-len(expected), len(seenPeers))
+	}
+	if got := <-done; got != "<nil>: all sent\n" {
 		t.Fatalf("consumer: %s", got)
 	}
+}
+
+type safeOutput struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (o *safeOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.b.Len()+len(p) > 4000 {
+		p = p[:4000-o.b.Len()]
+	}
+	return o.b.Write(p)
+}
+
+func (o *safeOutput) String() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.b.String()
 }
 
 // installPackage packs the repository as npm would publish it, installs the tarball into an empty directory and

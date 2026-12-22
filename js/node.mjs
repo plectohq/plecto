@@ -1,5 +1,5 @@
-// Plecto for JavaScript: a Node runs one Wasm messaging core and drives it over a stream the caller has already
-// connected and authorized. This version holds one live Peer per Node.
+// Plecto for JavaScript: one Node runs a Wasm messaging core for its configured peers and drives each stream the
+// caller has already connected and authorized.
 import * as abi from './abi_gen.mjs';
 import { Core, receiveSlots } from './core.mjs';
 
@@ -68,6 +68,7 @@ function abortable(signal, start) {
 export async function createNode({
   channels,
   maxSendMessageBytes = 1 << 20,
+  maxPeers = 2,
   negotiationTimeoutMs = 10_000,
   assemblyTimeoutMs = 10_000,
 }) {
@@ -88,42 +89,54 @@ export async function createNode({
   if (declared.reduce((sum, channel) => sum + channel.windowMessages, 0) > receiveSlots) {
     throw new RangeError('plecto: channel windows exceed the 32 inbound message slots');
   }
+  positive(maxPeers, abi.MAX_CONNECTIONS, 'maxPeers');
   const core = await Core.load({
     channels: declared,
+    maxPeers,
     negotiationMicros: positive(negotiationTimeoutMs, 3_600_000, 'negotiationTimeoutMs') * 1000,
     assemblyMicros: positive(assemblyTimeoutMs, 3_600_000, 'assemblyTimeoutMs') * 1000,
   });
-  return new Node(core, declared, positive(maxSendMessageBytes, maxMessageBytes, 'maxSendMessageBytes'));
+  return new Node(core, declared, positive(maxSendMessageBytes, maxMessageBytes, 'maxSendMessageBytes'), maxPeers);
 }
 
 class Node {
   #core;
   #channels;
-  #peer = null;
-  #generation = 0;
+  #maxPeers;
+  #peers = new Map();
+  #generations = new Uint32Array(abi.MAX_CONNECTIONS);
+  #events = [];
+  #stepping = false;
+  #wakeScheduled = false;
   #closed = false;
 
-  constructor(core, declared, maxSend) {
+  constructor(core, declared, maxSend, maxPeers) {
     this.#core = core;
+    this.#maxPeers = maxPeers;
     this.#channels = new Map(declared.map((channel, index) =>
       [channel.name, new Channel(this, channel.name, index + 1, maxSend)]));
   }
 
   // attach negotiates over socket and returns the ready Peer. It takes ownership of socket and destroys it on
-  // every error. It is refused while a peer is live or deliveries from a lost peer are still unreleased.
+  // every error. It is refused when the configured peer slots are full.
   async attach(socket, { signal } = {}) {
     let refusal;
     if (this.#closed) refusal = new PlectoError('closed', 'node is closed');
-    else if (this.#peer && !this.#peer.idle) {
-      refusal = new PlectoError('busy', 'this version holds one peer per Node, and one is still in use');
-    } else if (signal?.aborted) refusal = signal.reason;
+    else if (signal?.aborted) refusal = signal.reason;
+    let slot = -1;
+    if (!refusal) {
+      for (let i = 0; i < this.#maxPeers; i += 1) {
+        if (!this.#peers.has(i) && this.#generations[i] < 0xffffffff) { slot = i; break; }
+      }
+      if (slot < 0) refusal = new PlectoError('busy', 'no connection slot is available');
+    }
     if (refusal) {
       socket.destroy();
       throw refusal;
     }
-    this.#generation += 1;
-    const peer = new Peer(this, this.#core, this.#generation, socket, [...this.#channels.values()]);
-    this.#peer = peer;
+    const generation = ++this.#generations[slot];
+    const peer = new Peer(this, this.#core, slot, generation, socket, [...this.#channels.values()]);
+    this.#peers.set(slot, peer);
     try {
       await abortable(signal, (resolve, reject) => {
         peer.ready.then(resolve, reject);
@@ -141,14 +154,46 @@ class Node {
   }
 
   peers() {
-    return this.#peer?.live ? [this.#peer] : [];
+    return [...this.#peers.values()].filter((peer) => peer.live);
+  }
+
+  step(peer, event) {
+    this.#events.push({ peer, event });
+    if (this.#stepping) return;
+    this.#stepping = true;
+    try {
+      while (this.#events.length) {
+        const next = this.#events.shift();
+        for (const action of this.#core.step({ ...next.event, slot: next.peer.slot,
+          generation: next.peer.generation })) {
+          const target = this.#peers.get(action.slot);
+          if (!target) throw new PlectoError('protocol', `core action targets unused peer slot ${action.slot}`);
+          target.dispatch(action);
+        }
+      }
+    } finally {
+      this.#stepping = false;
+    }
+  }
+
+  retire(peer) {
+    if (peer.idle && this.#peers.get(peer.slot) === peer) this.#peers.delete(peer.slot);
+  }
+
+  free(slot, generation) {
+    if (!this.#core.free(slot, generation) || slot < receiveSlots || this.#wakeScheduled) return;
+    this.#wakeScheduled = true;
+    queueMicrotask(() => {
+      this.#wakeScheduled = false;
+      for (const peer of this.#peers.values()) peer.wakeForBuffer();
+    });
   }
 
   // close closes the peer, rejects pending receives and releases queued messages.
   async close() {
     this.#closed = true;
     for (const channel of this.#channels.values()) channel.shutdown();
-    await this.#peer?.close();
+    await Promise.all([...this.#peers.values()].map((peer) => peer.close()));
   }
 }
 
@@ -242,13 +287,15 @@ class Peer {
   #settled = false;
   #ended = false;
   #dead = false;
+  #blockedOnBuffer = false;
 
-  constructor(node, core, generation, socket, channels) {
+  constructor(node, core, slot, generation, socket, channels) {
     this.#core = core;
     this.#socket = socket;
     this.#channels = channels;
     this.#sends = channels.map(() => []);
     this.generation = generation;
+    this.slot = slot;
     this.node = node;
     this.ready = new Promise((resolve, reject) => {
       this.onReady = resolve;
@@ -339,7 +386,17 @@ class Peer {
 
   #step(event) {
     if (this.#dead) return;
-    for (const action of this.#core.step({ ...event, generation: this.generation })) this.#dispatch(action);
+    this.node.step(this, event);
+  }
+
+  dispatch(action) {
+    this.#dispatch(action);
+  }
+
+  wakeForBuffer() {
+    if (!this.#blockedOnBuffer) return;
+    this.#blockedOnBuffer = false;
+    if (this.#sends.some((queue) => queue.length)) this.#input(() => {});
   }
 
   // fail stops all I/O and closes the stream. pump then tells the core.
@@ -352,7 +409,7 @@ class Peer {
     this.#events = [];
     this.#writes = [];
     this.#reads = [];
-    if (this.#read?.handle) this.#core.free(this.#read.handle.slot, this.#read.handle.generation);
+    if (this.#read?.handle) this.node.free(this.#read.handle.slot, this.#read.handle.generation);
     this.#read = null;
     this.#socket.destroy();
     this.#pump();
@@ -377,7 +434,7 @@ class Peer {
         this.#deliver(action);
         break;
       case abi.ACTION_RELEASE_BUFFER:
-        this.#core.free(meta.readUInt32LE(abi.ACTION_RELEASE_BUFFER_BUFFER_SLOT),
+        this.node.free(meta.readUInt32LE(abi.ACTION_RELEASE_BUFFER_BUFFER_SLOT),
           meta.readUInt32LE(abi.ACTION_RELEASE_BUFFER_BUFFER_GENERATION));
         break;
       case abi.ACTION_PEER_CLOSED: {
@@ -467,6 +524,7 @@ class Peer {
         this.#input(() => {
           this.#held -= 1;
           this.#step({ kind: abi.EVENT_DELIVERY_RELEASED, op });
+          this.node.retire(this);
         });
       },
     });
@@ -514,7 +572,10 @@ class Peer {
   #submit(request) {
     const { channel, payload, lengths } = request;
     const handle = this.#core.alloc(receiveSlots, abi.MAX_CONNECTIONS, payload);
-    if (!handle) return false;
+    if (!handle) {
+      this.#blockedOnBuffer = true;
+      return false;
+    }
     const meta = Buffer.alloc(abi.EVENT_SUBMIT_SEND_PART_LENGTH_0 + lengths.length * 4);
     meta.writeUInt32LE(handle.slot, abi.EVENT_SUBMIT_SEND_BUFFER_SLOT);
     meta.writeUInt32LE(handle.generation, abi.EVENT_SUBMIT_SEND_BUFFER_GENERATION);
@@ -530,7 +591,7 @@ class Peer {
       this.#inflight.set(op, request);
       return true;
     }
-    this.#core.free(handle.slot, handle.generation);
+    this.node.free(handle.slot, handle.generation);
     if (!result || [notReady, busy, noCredit].includes(result.reason)) return false;
     const code = result.reason === unmatched ? 'no_channel'
       : [messageLimit, frameLimit].includes(result.reason) ? 'too_large' : 'refused';
@@ -580,7 +641,7 @@ class Peer {
 
   #completeRead({ kind, op, capacity, offset, handle }, bytes) {
     if (this.#closing) {
-      if (handle) this.#core.free(handle.slot, handle.generation);
+      if (handle) this.node.free(handle.slot, handle.generation);
       return;
     }
     if (kind !== abi.ACTION_READ_PAYLOAD) {
@@ -609,5 +670,6 @@ class Peer {
     this.#waitingBytes = 0;
     this.onRefused(error);
     this.onDone(error);
+    this.node.retire(this);
   }
 }

@@ -1,5 +1,6 @@
 // A consumer of the installed package: it imports "plecto" by name and nothing from the repository.
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { createConnection } from 'node:net';
 
 import { createNode } from 'plecto';
@@ -13,22 +14,47 @@ const connect = () => new Promise((resolve, reject) => {
 const limits = { windowBytes: 64 << 10, windowMessages: 1 };
 const node = await createNode({ channels: [{ name: 'control', ...limits }, { name: 'preview', ...limits }] });
 const peer = await node.attach(await connect(), { signal });
-assert.deepEqual(node.peers(), [peer]);
-await assert.rejects(node.attach(await connect()), { code: 'busy' });
+const second = await node.attach(await connect(), { signal });
+assert.deepEqual(node.peers(), [peer, second]);
 
 // Echo rounds with a one-message window on each side: a second round on a channel needs both releases to have
 // returned credit. The last message is longer than one DATA frame.
-for (const name of ['control', 'preview', 'control', 'preview']) {
+for (const [name, target] of [['control', peer], ['preview', second], ['control', second], ['preview', peer]]) {
   const channel = node.channel(name);
   const delivery = await channel.receive({ signal });
-  assert.equal(delivery.peer, peer);
   assert.equal(delivery.parts.length, 2);
-  await channel.sendTo(delivery.peer, delivery.parts, { signal });
+  assert.equal(delivery.peer, target);
+  await channel.sendTo(target, delivery.parts, { signal });
+  delivery.release();
+}
+
+// Go closes peer0, then asks this consumer to reconnect while peer1 stays live.
+assert.equal((await peer.done).code, 'eof');
+process.stdout.write('peer0 closed\n');
+await once(process.stdin, 'data');
+const replacement = await node.attach(await connect(), { signal });
+assert.equal(replacement.slot, peer.slot);
+assert.ok(replacement.generation > peer.generation);
+process.stdout.write('replacement ready\n');
+for (const target of [second, replacement]) {
+  const delivery = await node.channel('control').receive({ signal });
+  assert.equal(delivery.peer, target);
+  await node.channel('control').sendTo(target, delivery.parts, { signal });
   delivery.release();
 }
 
 // Go closes its side; this side must see the loss.
-assert.equal((await peer.done).code, 'eof');
+const describeClose = (error) => {
+  const cause = error.cause ? `${error.cause.name}: ${error.cause.message}` : 'none';
+  return `${error.code}: ${error.message}; cause=${cause}`.replace(/[\r\n]/g, ' ').slice(0, 400);
+};
+const secondDone = await second.done;
+process.stdout.write(`peer1 done ${describeClose(secondDone)}\n`);
+assert.equal(secondDone.code, 'eof');
+const replacementDone = await replacement.done;
+process.stdout.write(`replacement done ${describeClose(replacementDone)}\n`);
+assert.ok(replacementDone.code === 'eof' ||
+  (replacementDone.code === 'transport' && replacementDone.cause?.code === 'ECONNRESET'), describeClose(replacementDone));
 assert.deepEqual(node.peers(), []);
 await node.close();
 console.log('ok');

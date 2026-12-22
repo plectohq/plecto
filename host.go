@@ -540,9 +540,22 @@ func (c *Conn) pump() {
 			c.moved = true
 			c.step(ev)
 		case len(c.writes) > 0:
+			// Between two frames, take a waiting command and offer waiting sends, so that a small message
+			// does not wait for the rest of a large one.
+			select {
+			case cmd := <-c.cmds:
+				c.onCommand(cmd)
+			default:
+			}
+			if c.admit() || len(c.writes) == 0 {
+				continue
+			}
 			a := c.writes[0]
 			c.writes = c.writes[1:]
 			c.doWrite(a)
+			for _, ch := range c.chans {
+				ch.tried = false // the write may have freed what an earlier offer was refused for
+			}
 		case c.admit():
 		default:
 			if c.moved {
@@ -649,6 +662,7 @@ func (c *Conn) dispatch(a action) {
 			reason:   le.Uint32(a.meta[abi.ActionSendResultReason:]),
 		}
 	case abi.ActionSendLocalDone:
+		c.moved = true // its channel can take the next message
 		r := c.inflight[a.op]
 		delete(c.inflight, a.op)
 		if r == nil {
@@ -802,6 +816,15 @@ func (c *Conn) admitHead(ch *Channel) bool {
 		c.finishReq(r, err)
 		return true
 	}
+	// The core holds two messages and alternates them, which only helps if they are on different channels.
+	if c.sending(ch) {
+		if r.admitted != nil {
+			c.moved = true
+			return c.refuseTry(ch, r, errWouldBlock)
+		}
+		ch.tried = true
+		return false
+	}
 	if !r.assigned {
 		var ok bool
 		if r.slot, r.gen, ok = c.alloc(receiveSlots, abi.MaxConnections, r.pl.buf, r); !ok {
@@ -841,6 +864,7 @@ func (c *Conn) admitHead(ch *Channel) bool {
 	switch res.reason {
 	case reasonNotReady, reasonBusy, reasonCredit:
 		if r.admitted != nil {
+			c.moved = c.moved || res.reason == reasonBusy // a queued frame of ours is in the way
 			return c.refuseTry(ch, r, errWouldBlock)
 		}
 		ch.tried = true // wait for credit or queue room, then retry
@@ -856,6 +880,16 @@ func (c *Conn) admitHead(ch *Channel) bool {
 		c.finishReq(r, fmt.Errorf("plecto: send rejected (reason %d)", res.reason))
 	}
 	return true
+}
+
+// sending reports whether a message of ch is accepted and not yet fully written.
+func (c *Conn) sending(ch *Channel) bool {
+	for _, r := range c.inflight {
+		if r.chIdx == int(ch.id-1) {
+			return true
+		}
+	}
+	return false
 }
 
 // uncharge returns a request's bytes to the send budget, once.

@@ -7,11 +7,11 @@
 The generator source and module checksums were verified in the isolated
 compatibility probe. The generated package compiles with the repository's
 Go 1.23 toolchain. The Wasm artifact SHA-256 is
-`f0524c59d4def7aee9b145030d3386f074a304be7bbdf3d7f56b08b100c3610e`.
+`9a400d86de2b4056325812553ed4e80f3824b5e2d0746daccdac6856fe516060`.
 Build the artifact with the basename `core.wasm`; the Wasm `name` section
 includes the output basename, so another filename produces a different digest.
 The generated Go source SHA-256 is
-`51ad63483a9a6e789a4cc542697224c3a7492272f46a95fb7995708162c78b0d`.
+`426599dfc70d3a3a4a18d491095e11b46c307dd376569fdd7eb3dd6cfa03db74`.
 
 The generator module checksum is
 `h1:4rGV3IsHPRdnVFYxdCCM4BS5GyOnbr6ySOUhZZzATO0=`. Its `go.mod` checksum is

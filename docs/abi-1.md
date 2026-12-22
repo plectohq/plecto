@@ -95,9 +95,10 @@ one to 64 part lengths. The host validates the buffer range against its capacity
 sum to the payload size, maps the local channel name to the peer's declared receive ID, and checks the peer's
 message limit and byte/message credit. Rejected submissions retain caller ownership. Acceptance transfers one
 host reference and reserves the full payload byte count and one message slot. The active message emits its first
-`write_data_frame` action immediately. A waiting message emits only its accepted `send_result`; its first frame
-starts after the active message settles locally. The serialized connection owner copies each frame action,
-submits `send_write_started`, then starts that frame's I/O before processing any queued read completion.
+`write_data_frame` action immediately. A waiting message emits only its accepted `send_result`. When it uses a
+different channel, the core alternates its frames with the active message after each complete frame. Messages on one
+channel remain ordered and do not interleave. The serialized connection owner copies each frame action, submits
+`send_write_started`, then starts that frame's I/O before processing any queued read completion.
 
 The action carries a 272-byte prefix area, padded after the actual DATA header and FIRST part table, followed by
 the generation-checked buffer slice for that frame and its whole-frame cursor. FIRST carries every part length.

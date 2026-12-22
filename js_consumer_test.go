@@ -20,28 +20,7 @@ import (
 func TestPackedJavaScriptPackage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	app := t.TempDir()
-	run := func(dir, name string, args ...string) string {
-		cmd := exec.CommandContext(ctx, name, args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "npm_config_cache="+filepath.Join(app, ".npm"), "npm_config_offline=true",
-			"npm_config_update_notifier=false")
-		var stderr strings.Builder
-		cmd.Stderr = &stderr
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatalf("%s %v: %v\n%.4000s", name, args, err, stderr.String())
-		}
-		return strings.TrimSpace(string(out))
-	}
-	root, err := os.Getwd()
-	noErr(t, err)
-	tarball := run(root, "npm", "pack", "--silent", "--pack-destination", app)
-	noErr(t, os.WriteFile(filepath.Join(app, "package.json"), []byte(`{"private":true}`), 0o600))
-	run(app, "npm", "install", "--silent", "--no-audit", "--no-fund", filepath.Join(app, tarball))
-	script, err := os.ReadFile("testdata/consumer.mjs")
-	noErr(t, err)
-	noErr(t, os.WriteFile(filepath.Join(app, "consumer.mjs"), script, 0o600))
+	_, consumer := installPackage(ctx, t, "testdata/consumer.mjs")
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	noErr(t, err)
@@ -52,8 +31,7 @@ func TestPackedJavaScriptPackage(t *testing.T) {
 	t.Cleanup(func() { _ = node.Close() })
 
 	done := make(chan string, 1)
-	consumer := exec.CommandContext(ctx, "node", "consumer.mjs", fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
-	consumer.Dir = app
+	consumer.Args = append(consumer.Args, fmt.Sprint(ln.Addr().(*net.TCPAddr).Port))
 	var output strings.Builder
 	consumer.Stdout, consumer.Stderr = &output, &output
 	noErr(t, consumer.Start())
@@ -93,7 +71,7 @@ func TestPackedJavaScriptPackage(t *testing.T) {
 		fail(fmt.Sprintf("receive %d", i), err)
 		p := d.Parts()
 		if d.Peer() != peer || len(p) != 2 || !bytes.Equal(p[0], r.first) || len(p[1]) != 0 {
-			t.Fatalf("round %d: got %d parts, first is %d bytes", i, len(p), len(p[0]))
+			t.Fatalf("round %d: got %d parts or wrong bytes", i, len(p))
 		}
 		d.Release()
 	}
@@ -101,4 +79,35 @@ func TestPackedJavaScriptPackage(t *testing.T) {
 	if got := <-done; got != "<nil>: ok\n" {
 		t.Fatalf("consumer: %s", got)
 	}
+}
+
+// installPackage packs the repository as npm would publish it, installs the tarball into an empty directory and
+// copies script there. It returns that directory and a command, not yet started, that runs the script in it.
+func installPackage(ctx context.Context, t *testing.T, script string) (string, *exec.Cmd) {
+	t.Helper()
+	app := t.TempDir()
+	run := func(dir, name string, args ...string) string {
+		cmd := exec.CommandContext(ctx, name, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "npm_config_cache="+filepath.Join(app, ".npm"), "npm_config_offline=true",
+			"npm_config_update_notifier=false")
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s %v: %v\n%.4000s", name, args, err, stderr.String())
+		}
+		return strings.TrimSpace(string(out))
+	}
+	root, err := os.Getwd()
+	noErr(t, err)
+	tarball := run(root, "npm", "pack", "--silent", "--pack-destination", app)
+	noErr(t, os.WriteFile(filepath.Join(app, "package.json"), []byte(`{"private":true}`), 0o600))
+	run(app, "npm", "install", "--silent", "--no-audit", "--no-fund", filepath.Join(app, tarball))
+	source, err := os.ReadFile(script)
+	noErr(t, err)
+	noErr(t, os.WriteFile(filepath.Join(app, "consumer.mjs"), source, 0o600))
+	cmd := exec.CommandContext(ctx, "node", "consumer.mjs")
+	cmd.Dir = app
+	return app, cmd
 }

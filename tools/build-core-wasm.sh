@@ -25,7 +25,7 @@ if ! "$validator" --version | grep -F '1.0.34' >/dev/null; then
 fi
 
 sha256sum -c - <<EOF
-92f6d619bf31d1125fd85f29b0a9d4b588678bec9f37f9d30167b9204a8032f1  $repo_root/core/reference.c
+2d699f3fb9bc1958813e2433ab2b49861be1416ecfc27f5e8c388914bccaeaaa  $repo_root/core/reference.c
 193c726e434cae694b15dfd0daa98300f5afe8ec850a59e54e6346571950758f  $repo_root/core/abi_layout.h
 EOF
 
@@ -36,7 +36,7 @@ EOF
 	-Wl,--export=init -Wl,--export=step -Wl,--export=pending
 "$validator" "$output"
 actual=$(sha256sum "$output" | awk '{print $1}')
-if [[ "$actual" != f0524c59d4def7aee9b145030d3386f074a304be7bbdf3d7f56b08b100c3610e ]]; then
+if [[ "$actual" != 9a400d86de2b4056325812553ed4e80f3824b5e2d0746daccdac6856fe516060 ]]; then
 	printf 'unexpected core Wasm digest: %s\n' "$actual" >&2
 	exit 1
 fi

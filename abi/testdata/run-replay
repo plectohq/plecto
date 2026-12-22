@@ -14,7 +14,7 @@ for limit in "$run_timeout" "$total_budget"; do
   fi
 done
 # The number of scenarios in replay.go. Update it in the same change that adds or retires a scenario.
-expected_scenarios=97
+expected_scenarios=98
 
 project=$(realpath -e -- "${1:?source repository required}")
 scratch=$(realpath -e -- "${2:?scratch directory required}")

@@ -30,8 +30,8 @@ jobs:
       - name: Check pinned generated core artifacts
         run: |
           sha256sum --check - <<'EOF'
-          f0524c59d4def7aee9b145030d3386f074a304be7bbdf3d7f56b08b100c3610e  internal/coregen/core.wasm
-          51ad63483a9a6e789a4cc542697224c3a7492272f46a95fb7995708162c78b0d  internal/coregen/core.go
+          9a400d86de2b4056325812553ed4e80f3824b5e2d0746daccdac6856fe516060  internal/coregen/core.wasm
+          426599dfc70d3a3a4a18d491095e11b46c307dd376569fdd7eb3dd6cfa03db74  internal/coregen/core.go
           EOF
       - name: Run tests
         run: go test -race ./...

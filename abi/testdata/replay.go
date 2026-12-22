@@ -125,6 +125,11 @@ func main() {
 		{name: "close discards pending CREDIT behind READY", manifest: []wire.Frame{control, ready},
 			deferCredit: true, closeDeferredCredit: true,
 			data: &dataScenario{lengths: []uint32{2}, payload: "hi", creditCase: "pending"}},
+		{name: "outbound DATA of two channels takes turns between frames and resumes the larger message",
+			localManifest: []wire.Frame{declaration(7, "control", 1024, 4, 512),
+				declaration(8, "preview", 40000, 4, 40000)},
+			manifest: []wire.Frame{declaration(3, "control", 1024, 4, 512),
+				declaration(4, "preview", 40000, 1, 40000), ready}, outbound: "alternate"},
 		{name: "outbound single-part DATA resumes its partial prefix and releases after local write",
 			manifest: []wire.Frame{declaration(3, "control", 8, 2, 8), ready}, outbound: "partial"},
 		{name: "outbound DATA credit maps crossed channel IDs and restores prior outstanding window",
@@ -776,6 +781,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		remoteChannel = 3
 	}
 	var ledger buffer.Ledger
+	submitChannel := uint32(7)
 
 	submitParts := func(data []byte, partLengths []uint32, operation uint32) (buffer.Handle, bool, error) {
 		if len(partLengths) == 0 || len(partLengths) > 64 {
@@ -804,7 +810,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			binary.LittleEndian.PutUint32(metadata[abi.EventSubmitSendPartLength0+i*4:], size)
 		}
 		record := eventRecord(abi.EventSubmitSend, operation, slot, generation, uint32(len(metadata)), scenario{})
-		binary.LittleEndian.PutUint32(record[abi.RecordLocalChannelID:], 7)
+		binary.LittleEndian.PutUint32(record[abi.RecordLocalChannelID:], submitChannel)
 		if err := writeBatch(input, 0, record[:], metadata); err != nil {
 			return buffer.Handle{}, false, err
 		}
@@ -831,7 +837,7 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 			return buffer.Handle{}, false, fmt.Errorf("over-credit send reason %d, want exhausted credit", reason)
 		}
 		wantCount := int32(1)
-		queued := mode == "queue-two" && operation == 902 ||
+		queued := (mode == "queue-two" || mode == "alternate") && operation == 902 ||
 			(mode == "queue-close" || mode == "queue-credit") && operation == 903 ||
 			mode == "queue-close" && operation == 902 ||
 			mode == "queue-deferred" && (operation == 902 || operation == 903) ||
@@ -999,6 +1005,95 @@ func exchangeOutbound(input io.Writer, output io.Reader, mode string, headerOper
 		return request(output, abi.ActionReadHeader, 12)
 	}
 
+	if mode == "alternate" {
+		// A preview of three frames is in flight when a control message is submitted. The control frame goes
+		// out after the preview's first frame, and the preview then resumes where it stopped.
+		preview := bytes.Repeat([]byte("0123456789"), 3300)
+		small := []byte("stop")
+		const first, second = 16376, 16376 + 16384 // payload bytes written after one and two preview frames
+		frames := make([][]byte, 4)
+		for i, part := range []struct {
+			channel uint32
+			flags   uint8
+			lengths []uint32
+			data    []byte
+		}{
+			{4, wire.First, []uint32{uint32(len(preview))}, preview[:first]},
+			{3, wire.First | wire.Last, []uint32{uint32(len(small))}, small},
+			{4, 0, nil, preview[first:second]},
+			{4, wire.Last, nil, preview[second:]},
+		} {
+			frame, err := outboundFrame(part.channel, part.flags, part.lengths, part.data)
+			if err != nil {
+				return err
+			}
+			frames[i] = frame
+		}
+		submitChannel = 8
+		previewHandle, accepted, err := submit(preview, 901)
+		if err != nil || !accepted {
+			return fmt.Errorf("preview admission failed: %v", err)
+		}
+		var smallHandle buffer.Handle
+		// write checks the pending DATA action against frames[i], reports its start and completes it.
+		write := func(i int, handle buffer.Handle, offset int, data []byte, operation, channel uint32,
+			queue bool, actions int32) error {
+			writeOperation, available, _, err := readDataWriteFor(output, handle, uint32(2+offset), data, operation,
+				frames[i], slot, generation, channel)
+			if err != nil {
+				return fmt.Errorf("frame %d: %w", i, err)
+			}
+			record := eventRecord(abi.EventSendWriteStarted, operation, slot, generation, 0, scenario{})
+			if err := writeBatch(input, 0, record[:], nil); err != nil {
+				return err
+			}
+			if err := expectStatus(output, 0); err != nil {
+				return err
+			}
+			if queue {
+				submitChannel = 7
+				if smallHandle, accepted, err = submit(small, 902); err != nil || !accepted {
+					return fmt.Errorf("control admission failed: %v", err)
+				}
+			}
+			if trace != nil {
+				trace.DataFrames = append(trace.DataFrames, append([]byte(nil), frames[i]...))
+			}
+			if err := completeWrite(input, writeOperation, uint32(len(available))); err != nil {
+				return err
+			}
+			return expectStatus(output, actions)
+		}
+		settled := func(handle buffer.Handle, operation uint32) error {
+			action, done, err := readAction(output, abi.ActionSendLocalDone)
+			if err != nil || binary.LittleEndian.Uint32(action[abi.RecordOperationID:]) != operation ||
+				binary.LittleEndian.Uint32(done[abi.ActionSendLocalDoneResult:]) != 1 {
+				return fmt.Errorf("send %d did not settle: %v", operation, err)
+			}
+			_, release, err := readAction(output, abi.ActionReleaseBuffer)
+			if err != nil || binary.LittleEndian.Uint32(release[abi.ActionReleaseBufferBufferSlot:]) != handle.Slot ||
+				!ledger.Release(handle) {
+				return fmt.Errorf("send %d did not release its buffer: %v", operation, err)
+			}
+			return nil
+		}
+		if err := write(0, previewHandle, 0, preview[:first], 901, 8, true, 1); err != nil {
+			return err
+		}
+		if err := write(1, smallHandle, 0, small, 902, 7, false, 3); err != nil {
+			return err
+		}
+		if err := settled(smallHandle, 902); err != nil {
+			return err
+		}
+		if err := write(2, previewHandle, first, preview[first:second], 901, 8, false, 1); err != nil {
+			return err
+		}
+		if err := write(3, previewHandle, second, preview[second:], 901, 8, false, 2); err != nil {
+			return err
+		}
+		return settled(previewHandle, 901)
+	}
 	if mode == "queue-two" {
 		firstData := []byte("ab")
 		firstHandle, accepted, err := submit(firstData, 901)

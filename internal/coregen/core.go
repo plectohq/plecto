@@ -17,7 +17,7 @@ func New() *Module {
 	m := new(Module)
 	m.memory = make([]byte, minMem<<16)
 	memory_init(m.memory, data0, uint32(1024), 0, len(data0))
-	m.___stack_pointer = int32(2354704)
+	m.___stack_pointer = int32(2355216)
 	return m
 }
 
@@ -481,7 +481,7 @@ l0:
 					v13 = p16
 				}
 			l7:
-				v19 = v14*int32(35024) + int32(47600)
+				v19 = v14*int32(35032) + int32(47600)
 				t17 := int32(load32(mem, uint64(uint32(v2))+16))
 				v21 = t17
 				{
@@ -586,24 +586,24 @@ l0:
 						{
 							t33 := v15
 							v3 = v19 + v14
-							t34 := int32(load32(mem, uint32(v3+int32(15812))))
+							t34 := int32(load32(mem, uint32(v3+int32(15820))))
 							var p35 int32
 							if t34 != int32(0) {
 								p35 = 1
 							}
-							t36 := int32(load32(mem, uint32(v3+int32(16116))))
+							t36 := int32(load32(mem, uint32(v3+int32(16124))))
 							t37 := t33 + p35
 							var p38 int32
 							if t36 != int32(0) {
 								p38 = 1
 							}
-							t39 := int32(load32(mem, uint32(v3+int32(16420))))
+							t39 := int32(load32(mem, uint32(v3+int32(16428))))
 							t40 := t37 + p38
 							var p41 int32
 							if t39 != int32(0) {
 								p41 = 1
 							}
-							t42 := int32(load32(mem, uint32(v3+int32(16724))))
+							t42 := int32(load32(mem, uint32(v3+int32(16732))))
 							t43 := t40 + p41
 							var p44 int32
 							if t42 != int32(0) {
@@ -716,7 +716,7 @@ l0:
 					if v15 == 0 {
 						goto l2
 					}
-					v16 = v19 + int32(15812)
+					v16 = v19 + int32(15820)
 					v3 = int32(0)
 				l28:
 					{
@@ -793,7 +793,7 @@ l0:
 					if v21 != v3 {
 						goto l11
 					}
-					t72 := int64(load64(mem, uint64(uint32(v19))+35008))
+					t72 := int64(load64(mem, uint64(uint32(v19))+35016))
 					if uint64(v5) >= uint64(t72) {
 						goto l11
 					}
@@ -829,11 +829,11 @@ l0:
 						goto l11
 					}
 					v3 = v15*int32(304) + v19
-					t79 := int32(mem[uint32(v3+int32(15528))])
+					t79 := int32(mem[uint32(v3+int32(15536))])
 					if t79 == 0 {
 						goto l11
 					}
-					v3 = v3 + int32(15232)
+					v3 = v3 + int32(15240)
 					t80 := int32(load32(mem, uint64(uint32(v3))+280))
 					if t80 != v2 {
 						goto l11
@@ -866,12 +866,12 @@ l0:
 			store32(mem, uint64(uint32(i32(0)))+47592, uint32(0))
 			v7 = v4 + int32(16)
 			v8 = int32(0)
-		l151:
+		l155:
 			{
 				v3 = v8 << 5
 				t83 := int32(load32(mem, uint32(v3+int32(10612))))
 				v11 = t83
-				v19 = v11 * int32(35024)
+				v19 = v11 * int32(35032)
 				v1 = v19 + int32(47600)
 				t84 := int32(load32(mem, uint32(v3+int32(10616))))
 				v2 = t84
@@ -921,7 +921,7 @@ l0:
 											t91 := int64(load64(mem, uint64(uint32(i32(0)))+47520))
 											v17 = t91
 											t92 := int64(load64(mem, uint64(uint32(i32(0)))+47544))
-											t93 := int64(load64(mem, uint64(uint32(i32(0)))+2289136))
+											t93 := int64(load64(mem, uint64(uint32(i32(0)))+2289648))
 											t94 := v17
 											v13 = t93
 											if uint64(t94) > uint64(t92-v13) {
@@ -930,7 +930,7 @@ l0:
 											t95 := int64(load64(mem, uint64(uint32(i32(0)))+47528))
 											v12 = t95
 											t96 := int64(load64(mem, uint64(uint32(i32(0)))+47552))
-											t97 := int64(load64(mem, uint64(uint32(i32(0)))+2289144))
+											t97 := int64(load64(mem, uint64(uint32(i32(0)))+2289656))
 											t98 := v12
 											v18 = t97
 											if uint64(t98) > uint64(t96-v18) {
@@ -939,22 +939,22 @@ l0:
 											t99 := int64(load64(mem, uint64(uint32(i32(0)))+47536))
 											v10 = t99
 											t100 := int64(load64(mem, uint64(uint32(i32(0)))+47560))
-											t101 := int64(load64(mem, uint64(uint32(i32(0)))+0x22ee00))
+											t101 := int64(load64(mem, uint64(uint32(i32(0)))+2289664))
 											t102 := v10
 											v9 = t101
 											if uint64(t102) <= uint64(t100-v9) {
-												mem[uint64(uint32(v1))+15520] = byte(i32(1))
+												mem[uint64(uint32(v1))+15528] = byte(i32(1))
 												store32(mem, uint64(uint32(v1))+9252, uint32(0))
 												store32(mem, uint64(uint32(v1))+16, uint32(0))
-												store32(mem, uint64(uint32(v1))+15136, uint32(0))
-												store64(mem, uint64(uint32(v1))+15128, uint64(0))
+												store32(mem, uint64(uint32(v1))+15140, uint32(0))
+												store64(mem, uint64(uint32(v1))+15132, uint64(0))
 												store32(mem, uint64(uint32(v1))+9240, uint32(0))
-												store64(mem, uint64(uint32(i32(0)))+2289144, uint64(v18+v12))
-												store64(mem, uint64(uint32(i32(0)))+2289136, uint64(v13+v17))
-												store64(mem, uint64(uint32(i32(0)))+0x22ee00, uint64(v9+v10))
+												store64(mem, uint64(uint32(i32(0)))+2289656, uint64(v18+v12))
+												store64(mem, uint64(uint32(i32(0)))+2289648, uint64(v13+v17))
+												store64(mem, uint64(uint32(i32(0)))+2289664, uint64(v9+v10))
 												v15 = int32(64)
 												v2 = int32(47600)
-												v14 = int32(62740)
+												v14 = int32(62744)
 												v21 = int32(47632)
 											l44:
 												mem[uint32(v21+v19)] = byte(i32(0))
@@ -977,10 +977,10 @@ l0:
 												if v15 != 0 {
 													goto l44
 												}
-												store32(mem, uint64(uint32(v1))+15124, uint32(0))
-												store64(mem, uint64(uint32(v1))+15116, uint64(0))
+												store32(mem, uint64(uint32(v1))+15128, uint32(0))
+												store64(mem, uint64(uint32(v1))+15120, uint64(0))
+												mem[uint64(uint32(v1))+15116] = byte(i32(0))
 												mem[uint64(uint32(v1))+15112] = byte(i32(0))
-												mem[uint64(uint32(v1))+15108] = byte(i32(0))
 												store64(mem, uint64(uint32(v1))+14840, uint64(0))
 												store64(mem, uint64(uint32(v1))+14832, uint64(0))
 												store64(mem, uint64(uint32(v1))+14824, uint64(0))
@@ -1031,7 +1031,7 @@ l0:
 												t106 := int64(load32(mem, uint64(uint32(i32(0)))+47572))
 												t107 := v1
 												v17 = t105 + t106
-												store64(mem, uint64(uint32(t107))+35008, uint64(v17))
+												store64(mem, uint64(uint32(t107))+35016, uint64(v17))
 												store64(mem, uint32(v4), uint64(v17))
 												m._emit(int32(13), v11, int32(0), int32(0), v4, int32(8))
 												mem = m.memory
@@ -1081,178 +1081,178 @@ l0:
 												mem = m.memory
 												goto l31
 											case 2:
-												t115 := int32(load32(mem, uint64(uint32(v1))+14548))
-												v2 = t115
-												t116 := int32(load32(mem, uint64(uint32(v1))+14816))
-												t117 := int32(load32(mem, uint64(uint32(v1))+14812))
-												t118 := v2
-												v3 = t116 + t117
-												if uint32(t118) <= uint32(v3) {
+												t115 := int32(load32(mem, uint64(uint32(v1))+14816))
+												t116 := int32(load32(mem, uint64(uint32(v1))+14812))
+												v3 = t115 + t116
+												t117 := int32(load32(mem, uint64(uint32(v1))+14548))
+												t118 := v3
+												v2 = t117
+												if uint32(t118) >= uint32(v2) {
 													{
-														t123 := int32(load32(mem, uint64(uint32(v1))+14532))
-														v14 = t123
+														t145 := int32(load32(mem, uint64(uint32(v1))+14532))
+														v14 = t145
 														v3 = v14 + int32(-1)
 														if uint32(v3) > uint32(63) {
-															goto l55
+															goto l59
 														}
-														t124 := int32(load32(mem, uint64(uint32(v1))+14528))
-														if t124 == 0 {
-															goto l55
+														t146 := int32(load32(mem, uint64(uint32(v1))+14528))
+														if t146 == 0 {
+															goto l59
 														}
-														t125 := int32(mem[uint64(uint32(v1))+14820])
-														if t125 == 0 {
-															goto l55
+														t147 := int32(mem[uint64(uint32(v1))+14820])
+														if t147 == 0 {
+															goto l59
 														}
-														v21 = v1 + int32(15140)
-														t126 := int32(mem[uint32(v21+v3)])
-														v19 = t126
+														v21 = v1 + int32(15144)
+														t148 := int32(mem[uint32(v21+v3)])
+														v19 = t148
 														if v19 == 0 {
-															goto l55
+															goto l59
 														}
-														t127 := v19 * int32(144)
+														t149 := v19 * int32(144)
 														v15 = v1 + int32(20)
-														v19 = t127 + v15 + int32(-144)
-														t128 := int64(load32(mem, uint32(v19)))
-														v13 = t128
-														t129 := v13
+														v19 = t149 + v15 + int32(-144)
+														t150 := int64(load32(mem, uint32(v19)))
+														v13 = t150
+														t151 := v13
 														v3 = v1 + v3<<3
-														t130 := int64(load64(mem, uint64(uint32(v3))+13504))
-														v17 = t130
-														if uint64(t129) < uint64(v17) {
-															goto l55
+														t152 := int64(load64(mem, uint64(uint32(v3))+13504))
+														v17 = t152
+														if uint64(t151) < uint64(v17) {
+															goto l59
 														}
-														t131 := v13 - v17
+														t153 := v13 - v17
 														v13 = int64(uint32(v2))
-														if uint64(t131) < uint64(v13) {
-															goto l55
+														if uint64(t153) < uint64(v13) {
+															goto l59
 														}
-														t132 := int64(load64(mem, uint64(uint32(v3))+14016))
-														v12 = t132
-														t133 := int64(load32(mem, uint64(uint32(v19))+4))
-														if uint64(v12) >= uint64(t133) {
-															goto l55
+														t154 := int64(load64(mem, uint64(uint32(v3))+14016))
+														v12 = t154
+														t155 := int64(load32(mem, uint64(uint32(v19))+4))
+														if uint64(v12) >= uint64(t155) {
+															goto l59
 														}
-														t134 := int64(load64(mem, uint64(uint32(v3))+12992))
-														v18 = t134
+														t156 := int64(load64(mem, uint64(uint32(v3))+12992))
+														v18 = t156
 														if v18 == 0 {
-															goto l55
+															goto l59
 														}
-														t135 := int64(load64(mem, uint64(uint32(v3))+12480))
-														v10 = t135
+														t157 := int64(load64(mem, uint64(uint32(v3))+12480))
+														v10 = t157
 														if uint64(v10) >= uint64(v13) {
 															store32(mem, uint64(uint32(v1))+9252, uint32(5))
-															t139 := v3 + int32(12992)
+															t161 := v3 + int32(12992)
 															v9 = v18 + int64(-1)
-															store64(mem, uint32(t139), uint64(v9))
-															t140 := v3 + int32(12480)
+															store64(mem, uint32(t161), uint64(v9))
+															t162 := v3 + int32(12480)
 															v10 = v10 - v13
-															store64(mem, uint32(t140), uint64(v10))
+															store64(mem, uint32(t162), uint64(v10))
 															v16 = v3 + int32(13504)
-															t141 := v16
+															t163 := v16
 															v17 = v17 + v13
-															store64(mem, uint32(t141), uint64(v17))
+															store64(mem, uint32(t163), uint64(v17))
 															v22 = v3 + int32(14016)
-															t142 := v22
+															t164 := v22
 															v13 = v12 + int64(1)
-															store64(mem, uint32(t142), uint64(v13))
+															store64(mem, uint32(t164), uint64(v13))
 															{
-																t143 := int32(mem[uint64(uint32(v1))+15112])
-																if t143 == 0 {
-																	goto l57
+																t165 := int32(mem[uint64(uint32(v1))+15116])
+																if t165 == 0 {
+																	goto l61
 																}
 																v19 = int32(0)
 																{
-																	t144 := int32(load32(mem, uint64(uint32(v1))+15116))
-																	v2 = t144
+																	t166 := int32(load32(mem, uint64(uint32(v1))+15120))
+																	v2 = t166
 																	v23 = v2 + int32(-1)
 																	if uint32(v23) > uint32(63) {
-																		goto l58
+																		goto l62
 																	}
-																	t145 := int32(mem[uint32(v21+v23)])
-																	v21 = t145
+																	t167 := int32(mem[uint32(v21+v23)])
+																	v21 = t167
 																	if v21 == 0 {
-																		goto l58
+																		goto l62
 																	}
 																	v19 = v21*int32(144) + v15 + int32(-144)
 																}
-															l58:
+															l62:
 																{
 																	if v2 != v14 {
-																		goto l59
+																		goto l63
 																	}
-																	t146 := int64(load32(mem, uint64(uint32(v1))+15120))
-																	t147 := v17
-																	v12 = t146
-																	if uint64(t147) < uint64(v12) {
-																		goto l59
+																	t168 := int64(load32(mem, uint64(uint32(v1))+15124))
+																	t169 := v17
+																	v12 = t168
+																	if uint64(t169) < uint64(v12) {
+																		goto l63
 																	}
-																	t148 := int64(load32(mem, uint64(uint32(v1))+15124))
-																	t149 := v13
-																	v5 = t148
-																	if uint64(t149) < uint64(v5) {
-																		goto l59
+																	t170 := int64(load32(mem, uint64(uint32(v1))+15128))
+																	t171 := v13
+																	v5 = t170
+																	if uint64(t171) < uint64(v5) {
+																		goto l63
 																	}
 																	if v19 == 0 {
-																		goto l59
+																		goto l63
 																	}
-																	t150 := int64(load32(mem, uint32(v19)))
-																	v20 = t150
+																	t172 := int64(load32(mem, uint32(v19)))
+																	v20 = t172
 																	if uint64(v20) < uint64(v10) {
-																		goto l59
+																		goto l63
 																	}
-																	t151 := int64(load64(mem, uint64(uint32(v3))+11456))
-																	v6 = t151
+																	t173 := int64(load64(mem, uint64(uint32(v3))+11456))
+																	v6 = t173
 																	if uint64(v6) > uint64(v20-v10) {
-																		goto l59
+																		goto l63
 																	}
 																	if uint64(v20-(v10+v6)) < uint64(v12) {
-																		goto l59
+																		goto l63
 																	}
-																	t152 := int64(load32(mem, uint64(uint32(v19))+4))
-																	v10 = t152
+																	t174 := int64(load32(mem, uint64(uint32(v19))+4))
+																	v10 = t174
 																	if uint64(v10) < uint64(v9) {
-																		goto l59
+																		goto l63
 																	}
-																	t153 := int64(load64(mem, uint64(uint32(v3))+11968))
-																	v20 = t153
+																	t175 := int64(load64(mem, uint64(uint32(v3))+11968))
+																	v20 = t175
 																	if uint64(v20) > uint64(v10-v9) {
-																		goto l59
+																		goto l63
 																	}
 																	if uint64(v10-(v18+v20)+int64(1)) >= uint64(v5) {
-																		goto l60
+																		goto l64
 																	}
 																}
-															l59:
+															l63:
 																m._abort_stream(v11, int32(6))
 																mem = m.memory
 																goto l31
-															l60:
-																store32(mem, uint64(uint32(v1))+15124, uint32(0))
-																store64(mem, uint64(uint32(v1))+15116, uint64(0))
-																mem[uint64(uint32(v1))+15112] = byte(i32(0))
+															l64:
+																store32(mem, uint64(uint32(v1))+15128, uint32(0))
+																store64(mem, uint64(uint32(v1))+15120, uint64(0))
+																mem[uint64(uint32(v1))+15116] = byte(i32(0))
 																store64(mem, uint32(v22), uint64(v13-v5))
 																store64(mem, uint32(v16), uint64(v17-v12))
 																store64(mem, uint32(v3+int32(11456)), uint64(v6+v12))
 																store64(mem, uint32(v3+int32(11968)), uint64(v20+v5))
 															}
-														l57:
+														l61:
 															m._release_send(v11, int32(1))
 															mem = m.memory
 															{
-																t154 := int32(load32(mem, uint64(uint32(v1))+16))
-																if t154 != int32(11) {
+																t176 := int32(load32(mem, uint64(uint32(v1))+16))
+																if t176 != int32(11) {
 																	m._start_credit_write(v11)
 																	mem = m.memory
-																	t158 := int32(load32(mem, uint64(uint32(v1))+16))
-																	if t158 != int32(5) {
+																	t180 := int32(load32(mem, uint64(uint32(v1))+16))
+																	if t180 != int32(5) {
 																		goto l31
 																	}
-																	t159 := int32(load32(mem, uint64(uint32(v1))+9252))
-																	if t159 != int32(5) {
+																	t181 := int32(load32(mem, uint64(uint32(v1))+9252))
+																	if t181 != int32(5) {
 																		goto l31
 																	}
-																	t160 := int32(load32(mem, uint64(uint32(v1))+4))
-																	if t160 != 0 {
+																	t182 := int32(load32(mem, uint64(uint32(v1))+4))
+																	if t182 != 0 {
 																		goto l31
 																	}
 																	m._emit_read(int32(1), v11, int32(12))
@@ -1262,16 +1262,16 @@ l0:
 																store32(mem, uint64(uint32(v1))+16, uint32(5))
 																m._start_credit_write(v11)
 																mem = m.memory
-																t155 := int32(load32(mem, uint64(uint32(v1))+16))
-																if t155 != int32(5) {
+																t177 := int32(load32(mem, uint64(uint32(v1))+16))
+																if t177 != int32(5) {
 																	goto l31
 																}
-																t156 := int32(load32(mem, uint64(uint32(v1))+9252))
-																if t156 != int32(5) {
+																t178 := int32(load32(mem, uint64(uint32(v1))+9252))
+																if t178 != int32(5) {
 																	goto l31
 																}
-																t157 := int32(load32(mem, uint64(uint32(v1))+4))
-																if t157 != 0 {
+																t179 := int32(load32(mem, uint64(uint32(v1))+4))
+																if t179 != 0 {
 																	goto l31
 																}
 																m._emit_read(int32(1), v11, int32(12))
@@ -1280,14 +1280,14 @@ l0:
 															}
 														}
 													}
-												l55:
-													store32(mem, uint64(uint32(v1))+35016, uint32(6))
+												l59:
+													store32(mem, uint64(uint32(v1))+35024, uint32(6))
 													store32(mem, uint64(uint32(v1))+16, uint32(12))
-													store64(mem, uint64(uint32(v1))+35008, uint64(0))
-													store32(mem, uint64(uint32(v1))+15512, uint32(0))
+													store64(mem, uint64(uint32(v1))+35016, uint64(0))
+													store32(mem, uint64(uint32(v1))+15520, uint32(0))
 													store32(mem, uint64(uint32(v1))+4, uint32(0))
-													t136 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-													v3 = t136
+													t158 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+													v3 = t158
 													store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 													v3 = v3 << 5
 													mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -1296,10 +1296,10 @@ l0:
 													mem[uint32(v3+int32(11412))] = byte(v11)
 													store32(mem, uint32(v3+int32(11408)), uint32(0))
 													store64(mem, uint32(v3+int32(11400)), uint64(3))
-													t137 := int32(load32(mem, uint32(v1)))
-													t138 := v3 + int32(11416)
-													v1 = t137
-													mem[uint32(t138)] = byte(v1)
+													t159 := int32(load32(mem, uint32(v1)))
+													t160 := v3 + int32(11416)
+													v1 = t159
+													mem[uint32(t160)] = byte(v1)
 													store64(mem, uint32(v3+int32(11420)), uint64(0))
 													store32(mem, uint32(v3+int32(11428)), uint32(0))
 													mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -1311,31 +1311,114 @@ l0:
 												store32(mem, uint64(uint32(v1))+14812, uint32(v3))
 												{
 													{
-														if v3 == 0 {
+														t119 := int32(mem[uint64(uint32(v1))+15112])
+														if t119 != 0 {
 															goto l53
 														}
-														v3 = v2 - v3
-														p119 := int32(0x4000)
-														if uint32(v3) < uint32(0x4000) {
-															p119 = v3
-														}
-														v3 = p119
-														v2 = int32(12)
+														v21 = v2
 														goto l54
 													}
 												l53:
-													t120 := int32(load32(mem, uint64(uint32(v1))+14552))
-													t121 := v2
-													v14 = t120 << 2
-													v3 = int32(16380) - v14
-													p122 := v3
-													if uint32(v2) < uint32(v3) {
-														p122 = t121
+													{
+														t120 := int32(load32(mem, uint64(uint32(v1))+14828))
+														v14 = t120
+														t121 := int32(load32(mem, uint64(uint32(v1))+14532))
+														t122 := v14
+														v19 = t121
+														if t122 != v19 {
+															goto l55
+														}
+														v21 = v2
+														goto l54
 													}
-													v3 = p122
-													v2 = v14 + int32(16)
+												l55:
+													store32(mem, uint64(uint32(v1))+14828, uint32(v19))
+													store32(mem, uint64(uint32(v1))+14532, uint32(v14))
+													t123 := int32(load32(mem, uint64(uint32(v1))+14824))
+													v14 = t123
+													t124 := int32(load32(mem, uint64(uint32(v1))+14528))
+													store32(mem, uint64(uint32(v1))+14824, uint32(t124))
+													store32(mem, uint64(uint32(v1))+14528, uint32(v14))
+													t125 := int32(load32(mem, uint64(uint32(v1))+14536))
+													v14 = t125
+													t126 := int32(load32(mem, uint64(uint32(v1))+14832))
+													store32(mem, uint64(uint32(v1))+14536, uint32(t126))
+													store32(mem, uint64(uint32(v1))+14832, uint32(v14))
+													t127 := int64(load64(mem, uint64(uint32(v1))+14836))
+													v17 = t127
+													t128 := int64(load64(mem, uint64(uint32(v1))+14540))
+													store64(mem, uint64(uint32(v1))+14836, uint64(t128))
+													store64(mem, uint64(uint32(v1))+14540, uint64(v17))
+													t129 := int32(load32(mem, uint64(uint32(v1))+14844))
+													t130 := v1
+													v21 = t129
+													store32(mem, uint64(uint32(t130))+14548, uint32(v21))
+													store32(mem, uint64(uint32(v1))+14844, uint32(v2))
+													t131 := int32(load32(mem, uint64(uint32(v1))+14848))
+													v2 = t131
+													t132 := int32(load32(mem, uint64(uint32(v1))+14552))
+													store32(mem, uint64(uint32(v1))+14848, uint32(t132))
+													store32(mem, uint64(uint32(v1))+14552, uint32(v2))
+													t133 := int32(load32(mem, uint64(uint32(v1))+15108))
+													v2 = t133
+													store32(mem, uint64(uint32(v1))+15108, uint32(v3))
+													store32(mem, uint64(uint32(v1))+14812, uint32(v2))
+													v2 = int32(-256)
+												l56:
+													{
+														v3 = v1 + v2
+														v14 = v3 + int32(14812)
+														t134 := int64(load64(mem, uint32(v14)))
+														v17 = t134
+														t135 := v14
+														v19 = v3 + int32(15108)
+														t136 := int64(load64(mem, uint32(v19)))
+														store64(mem, uint32(t135), uint64(t136))
+														store64(mem, uint32(v19), uint64(v17))
+														v14 = v3 + int32(14820)
+														t137 := int64(load64(mem, uint32(v14)))
+														v17 = t137
+														t138 := v14
+														v3 = v3 + int32(15116)
+														t139 := int64(load64(mem, uint32(v3)))
+														store64(mem, uint32(t138), uint64(t139))
+														store64(mem, uint32(v3), uint64(v17))
+														v2 = v2 + int32(16)
+														if v2 != 0 {
+															goto l56
+														}
+													}
+													t140 := int32(load32(mem, uint64(uint32(v1))+14812))
+													v3 = t140
 												}
 											l54:
+												{
+													{
+														if v3 == 0 {
+															goto l57
+														}
+														v3 = v21 - v3
+														p141 := int32(0x4000)
+														if uint32(v3) < uint32(0x4000) {
+															p141 = v3
+														}
+														v3 = p141
+														v2 = int32(12)
+														goto l58
+													}
+												l57:
+													t142 := int32(load32(mem, uint64(uint32(v1))+14552))
+													t143 := v21
+													v2 = t142 << 2
+													v3 = int32(16380) - v2
+													p144 := v3
+													if uint32(v21) < uint32(v3) {
+														p144 = t143
+													}
+													v3 = p144
+													v2 = v2 + int32(16)
+												}
+											l58:
 												store32(mem, uint64(uint32(v1))+9248, uint32(0))
 												store32(mem, uint64(uint32(v1))+14816, uint32(v3))
 												store32(mem, uint64(uint32(v1))+9244, uint32(v2+v3))
@@ -1344,43 +1427,43 @@ l0:
 												goto l31
 											case 1:
 												{
-													t161 := int32(load32(mem, uint64(uint32(v1))+15128))
-													v3 = t161 + int32(-1)
+													t183 := int32(load32(mem, uint64(uint32(v1))+15132))
+													v3 = t183 + int32(-1)
 													if uint32(v3) > uint32(63) {
-														goto l62
+														goto l66
 													}
 													v3 = v1 + v3<<3
-													t162 := int64(load64(mem, uint64(uint32(v3))+10432))
-													v17 = t162
-													t163 := int64(load32(mem, uint64(uint32(v1))+15132))
-													t164 := v17
-													v13 = t163
-													if uint64(t164) < uint64(v13) {
-														goto l62
+													t184 := int64(load64(mem, uint64(uint32(v3))+10432))
+													v17 = t184
+													t185 := int64(load32(mem, uint64(uint32(v1))+15136))
+													t186 := v17
+													v13 = t185
+													if uint64(t186) < uint64(v13) {
+														goto l66
 													}
-													t165 := int64(load64(mem, uint64(uint32(v3))+10944))
-													v12 = t165
-													t166 := int64(load32(mem, uint64(uint32(v1))+15136))
-													t167 := v12
-													v18 = t166
-													if uint64(t167) >= uint64(v18) {
-														store32(mem, uint64(uint32(v1))+15136, uint32(0))
-														store64(mem, uint64(uint32(v1))+15128, uint64(0))
+													t187 := int64(load64(mem, uint64(uint32(v3))+10944))
+													v12 = t187
+													t188 := int64(load32(mem, uint64(uint32(v1))+15140))
+													t189 := v12
+													v18 = t188
+													if uint64(t189) >= uint64(v18) {
+														store32(mem, uint64(uint32(v1))+15140, uint32(0))
+														store64(mem, uint64(uint32(v1))+15132, uint64(0))
 														store32(mem, uint64(uint32(v1))+9252, uint32(5))
 														store64(mem, uint32(v3+int32(10944)), uint64(v12-v18))
 														store64(mem, uint32(v3+int32(10432)), uint64(v17-v13))
 														m._start_credit_write(v11)
 														mem = m.memory
-														t171 := int32(load32(mem, uint64(uint32(v1))+16))
-														if t171 != int32(5) {
+														t193 := int32(load32(mem, uint64(uint32(v1))+16))
+														if t193 != int32(5) {
 															goto l31
 														}
-														t172 := int32(load32(mem, uint64(uint32(v1))+9252))
-														if t172 != int32(5) {
+														t194 := int32(load32(mem, uint64(uint32(v1))+9252))
+														if t194 != int32(5) {
 															goto l31
 														}
-														t173 := int32(load32(mem, uint64(uint32(v1))+4))
-														if t173 != 0 {
+														t195 := int32(load32(mem, uint64(uint32(v1))+4))
+														if t195 != 0 {
 															goto l31
 														}
 														m._emit_read(int32(1), v11, int32(12))
@@ -1388,14 +1471,14 @@ l0:
 														goto l31
 													}
 												}
-											l62:
-												store32(mem, uint64(uint32(v1))+35016, uint32(6))
+											l66:
+												store32(mem, uint64(uint32(v1))+35024, uint32(6))
 												store32(mem, uint64(uint32(v1))+16, uint32(12))
-												store64(mem, uint64(uint32(v1))+35008, uint64(0))
-												store32(mem, uint64(uint32(v1))+15512, uint32(0))
+												store64(mem, uint64(uint32(v1))+35016, uint64(0))
+												store32(mem, uint64(uint32(v1))+15520, uint32(0))
 												store32(mem, uint64(uint32(v1))+4, uint32(0))
-												t168 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-												v3 = t168
+												t190 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+												v3 = t190
 												store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 												v3 = v3 << 5
 												mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -1404,10 +1487,10 @@ l0:
 												mem[uint32(v3+int32(11412))] = byte(v11)
 												store32(mem, uint32(v3+int32(11408)), uint32(0))
 												store64(mem, uint32(v3+int32(11400)), uint64(3))
-												t169 := int32(load32(mem, uint32(v1)))
-												t170 := v3 + int32(11416)
-												v1 = t169
-												mem[uint32(t170)] = byte(v1)
+												t191 := int32(load32(mem, uint32(v1)))
+												t192 := v3 + int32(11416)
+												v1 = t191
+												mem[uint32(t192)] = byte(v1)
 												store64(mem, uint32(v3+int32(11420)), uint64(0))
 												store32(mem, uint32(v3+int32(11428)), uint32(0))
 												mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -1415,18 +1498,18 @@ l0:
 												mem[uint32(v3+int32(11417))] = byte(int32(uint32(v1) >> 8))
 												goto l31
 											default:
-												t174 := int32(load32(mem, uint64(uint32(v1))+9240))
-												v3 = t174
-												p175 := int32(64)
+												t196 := int32(load32(mem, uint64(uint32(v1))+9240))
+												v3 = t196
+												p197 := int32(64)
 												if uint32(v3) > uint32(64) {
-													p175 = v3
+													p197 = v3
 												}
-												v16 = p175
+												v16 = p197
 												v2 = v3 * int32(144)
 												v14 = v2 + int32(38317)
 												v2 = v2 + int32(38160)
 												{
-												l65:
+												l69:
 													{
 														v21 = v14
 														if v16 == v3 {
@@ -1440,17 +1523,17 @@ l0:
 															mem = m.memory
 															goto l31
 														}
-														t176 := v1
+														t198 := v1
 														v3 = v3 + int32(1)
-														store32(mem, uint64(uint32(t176))+9240, uint32(v3))
+														store32(mem, uint64(uint32(t198))+9240, uint32(v3))
 														v14 = v21 + int32(144)
 														v15 = v2 + int32(156)
 														v22 = v2 + int32(144)
 														v2 = v22
-														t177 := int32(mem[uint32(v15)])
-														v15 = t177
+														t199 := int32(mem[uint32(v15)])
+														v15 = t199
 														if v15 == 0 {
-															goto l65
+															goto l69
 														}
 													}
 													v2 = int32(0)
@@ -1460,59 +1543,59 @@ l0:
 													store16(mem, uint64(uint32(v1))+9260, uint16(i32(0)))
 													store32(mem, uint64(uint32(v1))+9256, uint32(150864))
 													store64(mem, uint64(uint32(v1))+9248, uint64(0x100000000))
-													t178 := v1
+													t200 := v1
 													v3 = v15 + int32(12)
-													mem[uint64(uint32(t178))+9267] = byte(v3)
+													mem[uint64(uint32(t200))+9267] = byte(v3)
 													store32(mem, uint64(uint32(v1))+9244, uint32(v15+int32(24)))
 													mem[uint64(uint32(v1))+9266] = byte(int32(uint32(v3) >> 8))
-													t179 := int32(load32(mem, uint32(v22)))
-													t180 := v1
-													v3 = t179
-													store32(mem, uint64(uint32(t180))+9268, uint32(v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24))))
-													t181 := int32(load32(mem, uint32(v22+int32(4))))
-													t182 := v1
-													v3 = t181
-													store32(mem, uint64(uint32(t182))+9272, uint32(v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24))))
-													t183 := int32(load32(mem, uint32(v22+int32(8))))
-													t184 := v1
-													v3 = t183
-													store32(mem, uint64(uint32(t184))+9276, uint32(v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24))))
+													t201 := int32(load32(mem, uint32(v22)))
+													t202 := v1
+													v3 = t201
+													store32(mem, uint64(uint32(t202))+9268, uint32(v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24))))
+													t203 := int32(load32(mem, uint32(v22+int32(4))))
+													t204 := v1
+													v3 = t203
+													store32(mem, uint64(uint32(t204))+9272, uint32(v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24))))
+													t205 := int32(load32(mem, uint32(v22+int32(8))))
+													t206 := v1
+													v3 = t205
+													store32(mem, uint64(uint32(t206))+9276, uint32(v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24))))
 													if uint32(v15) < uint32(4) {
-														goto l66
+														goto l70
 													}
 													v14 = v15 & int32(252)
 													v2 = int32(0)
 													v3 = v21
-												l67:
+												l71:
 													{
-														t185 := int32(load32(mem, uint32(v3)))
-														store32(mem, uint32(v1+v2+int32(9280)), uint32(t185))
+														t207 := int32(load32(mem, uint32(v3)))
+														store32(mem, uint32(v1+v2+int32(9280)), uint32(t207))
 														v3 = v3 + int32(4)
-														t186 := v14
+														t208 := v14
 														v2 = v2 + int32(4)
-														if t186 != v2 {
-															goto l67
+														if t208 != v2 {
+															goto l71
 														}
 													}
-												l66:
+												l70:
 													v14 = v15 & int32(3)
 													if v14 == 0 {
-														goto l68
+														goto l72
 													}
 													v3 = v21 + v2
 													v1 = v2 + v19 + int32(56880)
-												l69:
+												l73:
 													{
-														t187 := int32(mem[uint32(v3)])
-														mem[uint32(v1)] = byte(t187)
+														t209 := int32(mem[uint32(v3)])
+														mem[uint32(v1)] = byte(t209)
 														v1 = v1 + int32(1)
 														v3 = v3 + int32(1)
 														v14 = v14 + int32(-1)
 														if v14 != 0 {
-															goto l69
+															goto l73
 														}
 													}
-												l68:
+												l72:
 													m._emit_write(v11)
 													mem = m.memory
 													goto l31
@@ -1525,49 +1608,49 @@ l0:
 									}
 								case 1:
 									store32(mem, uint64(uint32(v1))+4, uint32(0))
-									t188 := int32(load32(mem, uint32(v3+int32(10624))))
-									v2 = t188
+									t210 := int32(load32(mem, uint32(v3+int32(10624))))
+									v2 = t210
 									v3 = v2 + int32(11112)
 									{
-										t189 := int32(load32(mem, uint64(uint32(v1))+16))
-										switch t189 {
+										t211 := int32(load32(mem, uint64(uint32(v1))+16))
+										switch t211 {
 										default:
-											goto l74
+											goto l78
 										case 0:
-											t190 := int32(load32(mem, uint32(v3)))
-											v2 = t190
+											t212 := int32(load32(mem, uint32(v3)))
+											v2 = t212
 											if v2<<24|v2&int32(0xff00)<<8|(int32(uint32(v2)>>8)&int32(0xff00)|int32(uint32(v2)>>24)) != int32(1347223808) {
-												goto l74
+												goto l78
 											}
-											t191 := int32(load32(mem, uint64(uint32(v3))+4))
-											v2 = t191
+											t213 := int32(load32(mem, uint64(uint32(v3))+4))
+											v2 = t213
 											if v2<<24|v2&int32(0xff00)<<8|(int32(uint32(v2)>>8)&int32(0xff00)|int32(uint32(v2)>>24)) != 0 {
-												goto l74
+												goto l78
 											}
-											t192 := int32(load32(mem, uint64(uint32(v3))+8))
-											v3 = t192
+											t214 := int32(load32(mem, uint64(uint32(v3))+8))
+											v3 = t214
 											if v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24)) != int32(8) {
-												goto l74
+												goto l78
 											}
 											store32(mem, uint64(uint32(v1))+16, uint32(1))
 											m._emit_read(int32(2), v11, int32(8))
 											mem = m.memory
 											goto l31
 										case 1:
-											t193 := int32(load32(mem, uint32(v3)))
-											v2 = t193
+											t215 := int32(load32(mem, uint32(v3)))
+											v2 = t215
 											if v2<<24|v2&int32(0xff00)<<8|(int32(uint32(v2)>>8)&int32(0xff00)|int32(uint32(v2)>>24)) != int32(1) {
-												goto l74
+												goto l78
 											}
-											t194 := int32(load32(mem, uint64(uint32(v3))+4))
-											v3 = t194
+											t216 := int32(load32(mem, uint64(uint32(v3))+4))
+											v3 = t216
 											if v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24)) != 0 {
-												goto l74
+												goto l78
 											}
 											store32(mem, uint64(uint32(v1))+16, uint32(2))
 											store32(mem, uint64(uint32(v1))+8, uint32(12))
-											t195 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
-											v3 = t195 + int32(1)
+											t217 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
+											v3 = t217 + int32(1)
 											store32(mem, uint64(uint32(i32(0)))+47576, uint32(v3))
 											store32(mem, uint64(uint32(v1))+4, uint32(v3))
 											store32(mem, uint32(v4), uint32(12))
@@ -1575,33 +1658,33 @@ l0:
 											mem = m.memory
 											goto l31
 										case 2:
-											t196 := int32(load32(mem, uint64(uint32(v3))+4))
-											v2 = t196
+											t218 := int32(load32(mem, uint64(uint32(v3))+4))
+											v2 = t218
 											v2 = v2<<24 | v2&int32(0xff00)<<8 | (int32(uint32(v2)>>8)&int32(0xff00) | int32(uint32(v2)>>24))
-											t197 := int32(mem[uint64(uint32(v3))+9])
-											t198 := int32(mem[uint64(uint32(v3))+8])
-											t199 := int32(mem[uint64(uint32(v3))+10])
-											t200 := int32(mem[uint64(uint32(v3))+11])
-											t201 := t197<<16 | t198<<24 | t199<<8
-											v19 = t200
-											v14 = t201 | v19
+											t219 := int32(mem[uint64(uint32(v3))+9])
+											t220 := int32(mem[uint64(uint32(v3))+8])
+											t221 := int32(mem[uint64(uint32(v3))+10])
+											t222 := int32(mem[uint64(uint32(v3))+11])
+											t223 := t219<<16 | t220<<24 | t221<<8
+											v19 = t222
+											v14 = t223 | v19
 											{
-												t202 := int32(load32(mem, uint32(v3)))
-												v3 = t202
+												t224 := int32(load32(mem, uint32(v3)))
+												v3 = t224
 												v3 = v3<<24 | v3&int32(0xff00)<<8 | (int32(uint32(v3)>>8)&int32(0xff00) | int32(uint32(v3)>>24))
 												if v3 != int32(1347224320) {
-													goto l79
+													goto l83
 												}
 												if v2 != 0 {
-													goto l79
+													goto l83
 												}
 												if v14 != 0 {
-													goto l79
+													goto l83
 												}
 												store32(mem, uint64(uint32(v1))+4, uint32(0))
 												store32(mem, uint64(uint32(v1))+16, uint32(4))
-												t203 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-												v3 = t203
+												t225 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+												v3 = t225
 												store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 												v3 = v3 << 5
 												mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -1610,10 +1693,10 @@ l0:
 												mem[uint32(v3+int32(11412))] = byte(v11)
 												store32(mem, uint32(v3+int32(11408)), uint32(0))
 												store64(mem, uint32(v3+int32(11400)), uint64(5))
-												t204 := int32(load32(mem, uint32(v1)))
-												t205 := v3 + int32(11416)
-												v1 = t204
-												mem[uint32(t205)] = byte(v1)
+												t226 := int32(load32(mem, uint32(v1)))
+												t227 := v3 + int32(11416)
+												v1 = t226
+												mem[uint32(t227)] = byte(v1)
 												store64(mem, uint32(v3+int32(11420)), uint64(0))
 												store32(mem, uint32(v3+int32(11428)), uint32(0))
 												mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -1623,25 +1706,25 @@ l0:
 												mem = m.memory
 												goto l31
 											}
-										l79:
+										l83:
 											if v3 != int32(1347224064) {
-												goto l74
+												goto l78
 											}
 											if uint32(v2+int32(-65)) < uint32(i32(-64)) {
-												goto l74
+												goto l78
 											}
 											if uint32(v14+int32(-141)) < uint32(i32(-128)) {
-												goto l74
+												goto l78
 											}
-											t206 := int32(mem[uint32(v1+v2*int32(144)+int32(-112))])
-											if t206 != 0 {
-												goto l74
+											t228 := int32(mem[uint32(v1+v2*int32(144)+int32(-112))])
+											if t228 != 0 {
+												goto l78
 											}
 											store32(mem, uint64(uint32(v1))+16, uint32(3))
 											store32(mem, uint64(uint32(v1))+12, uint32(v2))
 											store32(mem, uint64(uint32(v1))+8, uint32(v14))
-											t207 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
-											v3 = t207 + int32(1)
+											t229 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
+											v3 = t229 + int32(1)
 											store32(mem, uint64(uint32(i32(0)))+47576, uint32(v3))
 											store32(mem, uint64(uint32(v1))+4, uint32(v3))
 											mem[uint64(uint32(v4))+3] = byte(i32(0))
@@ -1651,28 +1734,28 @@ l0:
 											mem = m.memory
 											goto l31
 										case 3:
-											t208 := int32(load32(mem, uint64(uint32(v1))+12))
-											t209 := int32(load32(mem, uint64(uint32(v1))+8))
-											t210 := int32(load32(mem, uint32(v3)))
-											t211 := v1 + int32(20)
-											t212 := v3 + int32(12)
-											t213 := t209 + int32(-12)
-											v2 = t210
-											t214 := int32(load32(mem, uint64(uint32(v3))+4))
-											t215 := v2<<24 | v2&int32(0xff00)<<8 | (int32(uint32(v2)>>8)&int32(0xff00) | int32(uint32(v2)>>24))
-											v2 = t214
-											t216 := int32(load32(mem, uint64(uint32(v3))+8))
-											t217 := v2<<24 | v2&int32(0xff00)<<8 | (int32(uint32(v2)>>8)&int32(0xff00) | int32(uint32(v2)>>24))
-											v3 = t216
-											t218 := m._save_declaration(t211, t208, t212, t213, t215, t217, v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24)))
+											t230 := int32(load32(mem, uint64(uint32(v1))+12))
+											t231 := int32(load32(mem, uint64(uint32(v1))+8))
+											t232 := int32(load32(mem, uint32(v3)))
+											t233 := v1 + int32(20)
+											t234 := v3 + int32(12)
+											t235 := t231 + int32(-12)
+											v2 = t232
+											t236 := int32(load32(mem, uint64(uint32(v3))+4))
+											t237 := v2<<24 | v2&int32(0xff00)<<8 | (int32(uint32(v2)>>8)&int32(0xff00) | int32(uint32(v2)>>24))
+											v2 = t236
+											t238 := int32(load32(mem, uint64(uint32(v3))+8))
+											t239 := v2<<24 | v2&int32(0xff00)<<8 | (int32(uint32(v2)>>8)&int32(0xff00) | int32(uint32(v2)>>24))
+											v3 = t238
+											t240 := m._save_declaration(t233, t230, t234, t235, t237, t239, v3<<24|v3&int32(0xff00)<<8|(int32(uint32(v3)>>8)&int32(0xff00)|int32(uint32(v3)>>24)))
 											mem = m.memory
-											if t218 == 0 {
-												goto l74
+											if t240 == 0 {
+												goto l78
 											}
 											store32(mem, uint64(uint32(v1))+16, uint32(2))
 											store32(mem, uint64(uint32(v1))+8, uint32(12))
-											t219 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
-											v3 = t219 + int32(1)
+											t241 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
+											v3 = t241 + int32(1)
 											store32(mem, uint64(uint32(i32(0)))+47576, uint32(v3))
 											store32(mem, uint64(uint32(v1))+4, uint32(v3))
 											store32(mem, uint32(v4), uint32(12))
@@ -1681,71 +1764,71 @@ l0:
 											goto l31
 										case 10:
 											{
-												t220 := int32(load32(mem, uint64(uint32(v1))+15204))
-												v19 = t220
+												t242 := int32(load32(mem, uint64(uint32(v1))+15208))
+												v19 = t242
 												v14 = v19 + int32(-1)
 												if uint32(v14) > uint32(63) {
-													goto l80
+													goto l84
 												}
-												t221 := int32(load32(mem, uint64(uint32(v3))+4))
-												v2 = t221
+												t243 := int32(load32(mem, uint64(uint32(v3))+4))
+												v2 = t243
 												v21 = v2<<24 | v2&int32(0xff00)<<8 | (int32(uint32(v2)>>8)&int32(0xff00) | int32(uint32(v2)>>24))
 												if v21 == 0 {
-													goto l80
+													goto l84
 												}
-												t222 := int32(mem[uint64(uint32(v1+v14))+15140])
-												v2 = t222
+												t244 := int32(mem[uint64(uint32(v1+v14))+15144])
+												v2 = t244
 												if v2 != 0 {
 													v15 = v2*int32(144) + v1 + int32(-124)
 													v2 = v1 + v14<<3
-													t226 := int64(load64(mem, uint64(uint32(v2))+14016))
-													v17 = t226
+													t248 := int64(load64(mem, uint64(uint32(v2))+14016))
+													v17 = t248
 													{
-														t227 := int64(load64(mem, uint64(uint32(v2))+13504))
-														v13 = t227
-														t228 := int32(load32(mem, uint32(v3)))
-														t229 := v13
-														v3 = t228
+														t249 := int64(load64(mem, uint64(uint32(v2))+13504))
+														v13 = t249
+														t250 := int32(load32(mem, uint32(v3)))
+														t251 := v13
+														v3 = t250
 														v3 = v3<<24 | v3&int32(0xff00)<<8 | (int32(uint32(v3)>>8)&int32(0xff00) | int32(uint32(v3)>>24))
 														v18 = int64(uint32(v3))
-														if uint64(t229) < uint64(v18) {
-															goto l82
+														if uint64(t251) < uint64(v18) {
+															goto l86
 														}
-														t230 := v17
+														t252 := v17
 														v12 = int64(uint32(v21))
-														if uint64(t230) < uint64(v12) {
-															goto l82
+														if uint64(t252) < uint64(v12) {
+															goto l86
 														}
 														{
 															{
-																t231 := int64(load32(mem, uint32(v15)))
-																v10 = t231
-																t232 := int64(load64(mem, uint64(uint32(v2))+12480))
-																t233 := v10
-																v9 = t232
-																if uint64(t233) < uint64(v9) {
-																	goto l83
+																t253 := int64(load32(mem, uint32(v15)))
+																v10 = t253
+																t254 := int64(load64(mem, uint64(uint32(v2))+12480))
+																t255 := v10
+																v9 = t254
+																if uint64(t255) < uint64(v9) {
+																	goto l87
 																}
-																t234 := int64(load64(mem, uint64(uint32(v2))+11456))
-																v5 = t234
+																t256 := int64(load64(mem, uint64(uint32(v2))+11456))
+																v5 = t256
 																if uint64(v5) > uint64(v10-v9) {
-																	goto l83
+																	goto l87
 																}
-																t235 := int64(load32(mem, uint64(uint32(v15))+4))
-																v20 = t235
-																t236 := int64(load64(mem, uint64(uint32(v2))+12992))
-																t237 := v20
-																v6 = t236
-																if uint64(t237) < uint64(v6) {
-																	goto l83
+																t257 := int64(load32(mem, uint64(uint32(v15))+4))
+																v20 = t257
+																t258 := int64(load64(mem, uint64(uint32(v2))+12992))
+																t259 := v20
+																v6 = t258
+																if uint64(t259) < uint64(v6) {
+																	goto l87
 																}
-																t238 := int64(load64(mem, uint64(uint32(v2))+11968))
-																v24 = t238
+																t260 := int64(load64(mem, uint64(uint32(v2))+11968))
+																v24 = t260
 																if uint64(v24) > uint64(v20-v6) {
-																	goto l83
+																	goto l87
 																}
 																if uint64(v10-(v9+v5)) < uint64(v18) {
-																	goto l83
+																	goto l87
 																}
 																if uint64(v20-(v6+v24)) >= uint64(v12) {
 																	store32(mem, uint64(uint32(v1))+16, uint32(5))
@@ -1758,14 +1841,14 @@ l0:
 																	goto l31
 																}
 															}
-														l83:
-															store32(mem, uint64(uint32(v1))+35016, uint32(6))
+														l87:
+															store32(mem, uint64(uint32(v1))+35024, uint32(6))
 															store32(mem, uint64(uint32(v1))+16, uint32(12))
-															store64(mem, uint64(uint32(v1))+35008, uint64(0))
-															store32(mem, uint64(uint32(v1))+15512, uint32(0))
+															store64(mem, uint64(uint32(v1))+35016, uint64(0))
+															store32(mem, uint64(uint32(v1))+15520, uint32(0))
 															store32(mem, uint64(uint32(v1))+4, uint32(0))
-															t239 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-															v3 = t239
+															t261 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+															v3 = t261
 															store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 															v3 = v3 << 5
 															mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -1774,10 +1857,10 @@ l0:
 															mem[uint32(v3+int32(11412))] = byte(v11)
 															store32(mem, uint32(v3+int32(11408)), uint32(0))
 															store64(mem, uint32(v3+int32(11400)), uint64(3))
-															t240 := int32(load32(mem, uint32(v1)))
-															t241 := v3 + int32(11416)
-															v1 = t240
-															mem[uint32(t241)] = byte(v1)
+															t262 := int32(load32(mem, uint32(v1)))
+															t263 := v3 + int32(11416)
+															v1 = t262
+															mem[uint32(t263)] = byte(v1)
 															store64(mem, uint32(v3+int32(11420)), uint64(0))
 															store32(mem, uint32(v3+int32(11428)), uint32(0))
 															mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -1786,55 +1869,55 @@ l0:
 															goto l31
 														}
 													}
-												l82:
+												l86:
 													{
-														t242 := int32(load32(mem, uint64(uint32(v1))+14528))
-														v14 = t242
+														t264 := int32(load32(mem, uint64(uint32(v1))+14528))
+														v14 = t264
 														if v14 != 0 {
 															{
 																{
 																	{
-																		t245 := int32(load32(mem, uint64(uint32(v1))+14532))
-																		var p246 int32
-																		if t245 == v19 {
-																			p246 = 1
+																		t267 := int32(load32(mem, uint64(uint32(v1))+14532))
+																		var p268 int32
+																		if t267 == v19 {
+																			p268 = 1
 																		}
-																		v16 = p246
+																		v16 = p268
 																		if v16 != 0 {
-																			goto l87
+																			goto l91
 																		}
-																		t247 := int64(load64(mem, uint64(uint32(v2))+12480))
-																		v5 = t247
+																		t269 := int64(load64(mem, uint64(uint32(v2))+12480))
+																		v5 = t269
 																		v12 = int64(0)
-																		goto l88
+																		goto l92
 																	}
-																l87:
-																	t248 := int64(load64(mem, uint64(uint32(v2))+12480))
-																	v5 = t248
-																	t249 := int64(load32(mem, uint64(uint32(v1))+14548))
-																	t250 := v5
-																	v12 = t249
-																	if uint64(t250) < uint64(v12) {
-																		goto l89
+																l91:
+																	t270 := int64(load64(mem, uint64(uint32(v2))+12480))
+																	v5 = t270
+																	t271 := int64(load32(mem, uint64(uint32(v1))+14548))
+																	t272 := v5
+																	v12 = t271
+																	if uint64(t272) < uint64(v12) {
+																		goto l93
 																	}
 																}
-															l88:
-																t251 := int64(load64(mem, uint64(uint32(v2))+12992))
-																v20 = t251
-																t252 := v20
+															l92:
+																t273 := int64(load64(mem, uint64(uint32(v2))+12992))
+																v20 = t273
+																t274 := v20
 																v10 = int64(uint32(v16))
-																if uint64(t252) >= uint64(v10) {
-																	goto l86
+																if uint64(t274) >= uint64(v10) {
+																	goto l90
 																}
 															}
-														l89:
-															store32(mem, uint64(uint32(v1))+35016, uint32(6))
+														l93:
+															store32(mem, uint64(uint32(v1))+35024, uint32(6))
 															store32(mem, uint64(uint32(v1))+16, uint32(12))
-															store64(mem, uint64(uint32(v1))+35008, uint64(0))
-															store32(mem, uint64(uint32(v1))+15512, uint32(0))
+															store64(mem, uint64(uint32(v1))+35016, uint64(0))
+															store32(mem, uint64(uint32(v1))+15520, uint32(0))
 															store32(mem, uint64(uint32(v1))+4, uint32(0))
-															t253 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-															v3 = t253
+															t275 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+															v3 = t275
 															store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 															v3 = v3 << 5
 															mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -1843,10 +1926,10 @@ l0:
 															mem[uint32(v3+int32(11412))] = byte(v11)
 															store32(mem, uint32(v3+int32(11408)), uint32(0))
 															store64(mem, uint32(v3+int32(11400)), uint64(3))
-															t254 := int32(load32(mem, uint32(v1)))
-															t255 := v3 + int32(11416)
-															v1 = t254
-															mem[uint32(t255)] = byte(v1)
+															t276 := int32(load32(mem, uint32(v1)))
+															t277 := v3 + int32(11416)
+															v1 = t276
+															mem[uint32(t277)] = byte(v1)
 															store64(mem, uint32(v3+int32(11420)), uint64(0))
 															store32(mem, uint32(v3+int32(11428)), uint32(0))
 															mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -1854,24 +1937,24 @@ l0:
 															mem[uint32(v3+int32(11417))] = byte(int32(uint32(v1) >> 8))
 															goto l31
 														}
-														t243 := int64(load64(mem, uint64(uint32(v2))+12992))
-														v20 = t243
-														t244 := int64(load64(mem, uint64(uint32(v2))+12480))
-														v5 = t244
+														t265 := int64(load64(mem, uint64(uint32(v2))+12992))
+														v20 = t265
+														t266 := int64(load64(mem, uint64(uint32(v2))+12480))
+														v5 = t266
 														v12 = int64(0)
 														v10 = int64(0)
-														goto l86
+														goto l90
 													}
 												}
 											}
-										l80:
-											store32(mem, uint64(uint32(v1))+35016, uint32(6))
+										l84:
+											store32(mem, uint64(uint32(v1))+35024, uint32(6))
 											store32(mem, uint64(uint32(v1))+16, uint32(12))
-											store64(mem, uint64(uint32(v1))+35008, uint64(0))
-											store32(mem, uint64(uint32(v1))+15512, uint32(0))
+											store64(mem, uint64(uint32(v1))+35016, uint64(0))
+											store32(mem, uint64(uint32(v1))+15520, uint32(0))
 											store32(mem, uint64(uint32(v1))+4, uint32(0))
-											t223 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-											v3 = t223
+											t245 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+											v3 = t245
 											store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 											v3 = v3 << 5
 											mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -1880,10 +1963,10 @@ l0:
 											mem[uint32(v3+int32(11412))] = byte(v11)
 											store32(mem, uint32(v3+int32(11408)), uint32(0))
 											store64(mem, uint32(v3+int32(11400)), uint64(3))
-											t224 := int32(load32(mem, uint32(v1)))
-											t225 := v3 + int32(11416)
-											v1 = t224
-											mem[uint32(t225)] = byte(v1)
+											t246 := int32(load32(mem, uint32(v1)))
+											t247 := v3 + int32(11416)
+											v1 = t246
+											mem[uint32(t247)] = byte(v1)
 											store64(mem, uint32(v3+int32(11420)), uint64(0))
 											store32(mem, uint32(v3+int32(11428)), uint32(0))
 											mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -1891,27 +1974,27 @@ l0:
 											mem[uint32(v3+int32(11417))] = byte(int32(uint32(v1) >> 8))
 											goto l31
 										case 6:
-											t256 := int32(mem[uint64(uint32(v3))+2])
-											t257 := int32(mem[uint64(uint32(v3))+3])
-											if t256<<8|t257 != 0 {
-												goto l74
+											t278 := int32(mem[uint64(uint32(v3))+2])
+											t279 := int32(mem[uint64(uint32(v3))+3])
+											if t278<<8|t279 != 0 {
+												goto l78
 											}
-											t258 := int32(mem[uint64(uint32(v3))+1])
-											t259 := int32(mem[uint32(v3)])
-											v3 = t258<<16 | t259<<24
+											t280 := int32(mem[uint64(uint32(v3))+1])
+											t281 := int32(mem[uint32(v3)])
+											v3 = t280<<16 | t281<<24
 											if uint32(v3+int32(-0x410000)) < uint32(i32(-0x400000)) {
-												goto l74
+												goto l78
 											}
 											v2 = int32(uint32(v3) >> 14)
-											t260 := int32(load32(mem, uint64(uint32(v1))+15208))
-											if uint32(v2) > uint32(t260+int32(-4)) {
-												goto l74
+											t282 := int32(load32(mem, uint64(uint32(v1))+15212))
+											if uint32(v2) > uint32(t282+int32(-4)) {
+												goto l78
 											}
 											store32(mem, uint64(uint32(v1))+16, uint32(7))
-											store32(mem, uint64(uint32(v1))+15224, uint32(int32(uint32(v3)>>16)))
+											store32(mem, uint64(uint32(v1))+15232, uint32(int32(uint32(v3)>>16)))
 											store32(mem, uint64(uint32(v1))+8, uint32(v2))
-											t261 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
-											v14 = t261 + int32(1)
+											t283 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
+											v14 = t283 + int32(1)
 											store32(mem, uint64(uint32(i32(0)))+47576, uint32(v14))
 											store32(mem, uint64(uint32(v1))+4, uint32(v14))
 											store16(mem, uint64(uint32(v4))+2, uint16(i32(0)))
@@ -1921,111 +2004,111 @@ l0:
 											mem = m.memory
 											goto l31
 										case 7:
-											t262 := int32(load32(mem, uint64(uint32(v1))+15204))
-											v15 = t262
-											v21 = v15*int32(304) + v1 + int32(15232)
+											t284 := int32(load32(mem, uint64(uint32(v1))+15208))
+											v15 = t284
+											v21 = v15*int32(304) + v1 + int32(15240)
 											{
-												t263 := int32(load32(mem, uint64(uint32(v1))+15212))
-												v16 = t263
+												t285 := int32(load32(mem, uint64(uint32(v1))+15216))
+												v16 = t285
 												v23 = v16 & int32(1)
 												if v23 == 0 {
-													t267 := int64(load32(mem, uint64(uint32(v1))+15484))
-													v17 = t267
+													t289 := int64(load32(mem, uint64(uint32(v1))+15492))
+													v17 = t289
 													if v17 == 0 {
-														goto l74
+														goto l78
 													}
-													t268 := int64(load32(mem, uint64(uint32(v21))+4))
-													v17 = v17 + t268
-													t269 := int64(load32(mem, uint32(v21)))
-													t270 := v17
-													v13 = t269
-													if uint64(t270) > uint64(v13) {
-														goto l74
+													t290 := int64(load32(mem, uint64(uint32(v21))+4))
+													v17 = v17 + t290
+													t291 := int64(load32(mem, uint32(v21)))
+													t292 := v17
+													v13 = t291
+													if uint64(t292) > uint64(v13) {
+														goto l78
 													}
-													var p271 int32
+													var p293 int32
 													if v16&int32(2) == 0 {
-														p271 = 1
+														p293 = 1
 													}
-													var p272 int32
+													var p294 int32
 													if v17 == v13 {
-														p272 = 1
+														p294 = 1
 													}
-													if p271 == p272 {
-														goto l74
+													if p293 == p294 {
+														goto l78
 													}
 													m._start_payload(v11, v23)
 													mem = m.memory
 													goto l31
 												}
 												{
-													t264 := int32(load32(mem, uint64(uint32(v1))+15224))
-													v22 = t264
+													t286 := int32(load32(mem, uint64(uint32(v1))+15232))
+													v22 = t286
 													if v22 != 0 {
 														v2 = v2 + int32(11115)
-														v14 = v1 + int32(15228)
+														v14 = v1 + int32(15236)
 														v17 = int64(0)
 														v19 = v22
-													l93:
+													l97:
 														{
-															t265 := int32(load32(mem, uint32(v2+int32(-3))))
-															t266 := v14
-															v3 = t265
+															t287 := int32(load32(mem, uint32(v2+int32(-3))))
+															t288 := v14
+															v3 = t287
 															v3 = v3<<24 | v3&int32(0xff00)<<8 | (int32(uint32(v3)>>8)&int32(0xff00) | int32(uint32(v3)>>24))
-															store32(mem, uint32(t266), uint32(v3))
+															store32(mem, uint32(t288), uint32(v3))
 															v17 = v17 + int64(uint32(v3))
 															v2 = v2 + int32(4)
 															v14 = v14 + int32(4)
 															v19 = v19 + int32(-1)
 															if v19 != 0 {
-																goto l93
+																goto l97
 															}
-															goto l94
+															goto l98
 														}
 													}
 													v3 = int32(0)
 													v17 = int64(0)
-													goto l92
+													goto l96
 												}
 											}
 										case 5:
-											t273 := m._data_header(v11, v3)
+											t295 := m._data_header(v11, v3)
 											mem = m.memory
-											if t273 != 0 {
+											if t295 != 0 {
 												goto l31
 											}
-											goto l74
+											goto l78
 										}
 									}
 								case 3:
-									t274 := int32(load32(mem, uint64(uint32(v1))+15204))
-									v16 = t274
+									t296 := int32(load32(mem, uint64(uint32(v1))+15208))
+									v16 = t296
 									v21 = v16 * int32(304)
-									v14 = v21 + v1 + int32(15232)
+									v14 = v21 + v1 + int32(15240)
 									{
-										t275 := int32(load32(mem, uint64(uint32(v1))+15504))
-										if t275 == 0 {
-											goto l95
+										t297 := int32(load32(mem, uint64(uint32(v1))+15512))
+										if t297 == 0 {
+											goto l99
 										}
-										t276 := int32(load32(mem, uint32(v3+int32(10624))))
-										t277 := v14
-										v3 = t276
-										t278 := int32(load32(mem, uint32(v3+int32(11116))))
-										store32(mem, uint64(uint32(t277))+268, uint32(t278))
-										t279 := int32(load32(mem, uint32(v3+int32(11120))))
-										store32(mem, uint64(uint32(v14))+272, uint32(t279))
+										t298 := int32(load32(mem, uint32(v3+int32(10624))))
+										t299 := v14
+										v3 = t298
+										t300 := int32(load32(mem, uint32(v3+int32(11116))))
+										store32(mem, uint64(uint32(t299))+268, uint32(t300))
+										t301 := int32(load32(mem, uint32(v3+int32(11120))))
+										store32(mem, uint64(uint32(v14))+272, uint32(t301))
 									}
-								l95:
-									store32(mem, uint64(uint32(v1))+15512, uint32(0))
-									t280 := int32(load32(mem, uint64(uint32(v14))+4))
-									t281 := int32(load32(mem, uint64(uint32(v1))+15516))
-									store32(mem, uint64(uint32(v14))+4, uint32(t280+t281))
+								l99:
+									store32(mem, uint64(uint32(v1))+15520, uint32(0))
+									t302 := int32(load32(mem, uint64(uint32(v14))+4))
+									t303 := int32(load32(mem, uint64(uint32(v1))+15524))
+									store32(mem, uint64(uint32(v14))+4, uint32(t302+t303))
 									{
-										t282 := int32(load32(mem, uint64(uint32(v1))+15508))
-										if t282 == 0 {
+										t304 := int32(load32(mem, uint64(uint32(v1))+15516))
+										if t304 == 0 {
 											store32(mem, uint64(uint32(v1))+16, uint32(5))
 											store32(mem, uint64(uint32(v1))+8, uint32(12))
-											t296 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
-											v3 = t296 + int32(1)
+											t318 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
+											v3 = t318 + int32(1)
 											store32(mem, uint64(uint32(i32(0)))+47576, uint32(v3))
 											store32(mem, uint64(uint32(v1))+4, uint32(v3))
 											store32(mem, uint32(v4), uint32(12))
@@ -2034,66 +2117,66 @@ l0:
 											goto l31
 										}
 										store16(mem, uint64(uint32(v14))+296, uint16(i32(256)))
-										t283 := int32(load32(mem, uint64(uint32(v14))+280))
-										v3 = t283
+										t305 := int32(load32(mem, uint64(uint32(v14))+280))
+										v3 = t305
 										store32(mem, uint64(uint32(v14))+280, uint32(0))
-										t284 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
-										t285 := v14
-										v2 = t284 + int32(1)
-										store32(mem, uint64(uint32(t285))+276, uint32(v2))
+										t306 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
+										t307 := v14
+										v2 = t306 + int32(1)
+										store32(mem, uint64(uint32(t307))+276, uint32(v2))
 										store32(mem, uint64(uint32(i32(0)))+47576, uint32(v2))
 										store64(mem, uint32(v4), uint64(0))
 										m._emit(int32(15), v11, v3, v16, v4, int32(8))
 										mem = m.memory
-										t286 := int64(load64(mem, uint64(uint32(v14))+268))
-										store64(mem, uint32(v4), uint64(t286))
-										t287 := int32(load32(mem, uint32(v14)))
-										store32(mem, uint64(uint32(v4))+8, uint32(t287))
-										t288 := int32(load32(mem, uint64(uint32(v14))+8))
-										t289 := v4
-										v15 = t288
-										store32(mem, uint64(uint32(t289))+12, uint32(v15))
+										t308 := int64(load64(mem, uint64(uint32(v14))+268))
+										store64(mem, uint32(v4), uint64(t308))
+										t309 := int32(load32(mem, uint32(v14)))
+										store32(mem, uint64(uint32(v4))+8, uint32(t309))
+										t310 := int32(load32(mem, uint64(uint32(v14))+8))
+										t311 := v4
+										v15 = t310
+										store32(mem, uint64(uint32(t311))+12, uint32(v15))
 										{
 											if v15 == 0 {
-												goto l97
+												goto l101
 											}
 											v22 = v15 & int32(1)
 											v2 = int32(0)
 											if v15 == int32(1) {
-												goto l98
+												goto l102
 											}
 											v19 = v19 + v21 + int32(47600)
 											v21 = v15 & int32(-2)
 											v3 = int32(0)
 											v2 = int32(0)
-										l99:
+										l103:
 											{
-												t290 := int64(load64(mem, uint32(v19+v3+int32(15244))))
-												store64(mem, uint32(v4+v3+int32(16)), uint64(t290))
+												t312 := int64(load64(mem, uint32(v19+v3+int32(15252))))
+												store64(mem, uint32(v4+v3+int32(16)), uint64(t312))
 												v3 = v3 + int32(8)
-												t291 := v21
+												t313 := v21
 												v2 = v2 + int32(2)
-												if t291 != v2 {
-													goto l99
+												if t313 != v2 {
+													goto l103
 												}
 											}
-										l98:
+										l102:
 											if v22 == 0 {
-												goto l97
+												goto l101
 											}
-											t292 := v7
+											t314 := v7
 											v3 = v2 << 2
-											t293 := int32(load32(mem, uint32(v14+int32(12)+v3)))
-											store32(mem, uint32(t292+v3), uint32(t293))
+											t315 := int32(load32(mem, uint32(v14+int32(12)+v3)))
+											store32(mem, uint32(t314+v3), uint32(t315))
 										}
-									l97:
-										t294 := int32(load32(mem, uint64(uint32(v14))+276))
-										m._emit(int32(10), v11, t294, v16, v4, v15<<2+int32(16))
+									l101:
+										t316 := int32(load32(mem, uint64(uint32(v14))+276))
+										m._emit(int32(10), v11, t316, v16, v4, v15<<2+int32(16))
 										mem = m.memory
 										store32(mem, uint64(uint32(v1))+16, uint32(5))
 										store32(mem, uint64(uint32(v1))+8, uint32(12))
-										t295 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
-										v3 = t295 + int32(1)
+										t317 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
+										v3 = t317 + int32(1)
 										store32(mem, uint64(uint32(i32(0)))+47576, uint32(v3))
 										store32(mem, uint64(uint32(v1))+4, uint32(v3))
 										store32(mem, uint64(uint32(v4))+284, uint32(12))
@@ -2102,104 +2185,104 @@ l0:
 										goto l31
 									}
 								case 8:
-									t297 := int32(load32(mem, uint32(v3+int32(10608))))
-									v14 = t297
+									t319 := int32(load32(mem, uint32(v3+int32(10608))))
+									v14 = t319
 									v2 = int32(1)
 									{
-										t298 := int32(load32(mem, uint64(uint32(v1))+16))
-										if t298&int32(-2) == int32(12) {
-											goto l100
+										t320 := int32(load32(mem, uint64(uint32(v1))+16))
+										if t320&int32(-2) == int32(12) {
+											goto l104
 										}
-										t299 := int64(load64(mem, uint64(uint32(v1))+35008))
-										if t299 != int64(0) {
-											goto l100
+										t321 := int64(load64(mem, uint64(uint32(v1))+35016))
+										if t321 != int64(0) {
+											goto l104
 										}
 										v2 = int32(3)
-										t300 := int32(load32(mem, uint32(v3+int32(10620))))
-										v21 = t300
+										t322 := int32(load32(mem, uint32(v3+int32(10620))))
+										v21 = t322
 										if uint32(v21+int32(-65)) < uint32(i32(-64)) {
-											goto l100
+											goto l104
 										}
 										v15 = v21 + int32(-1)
-										t301 := int32(mem[uint32(v15*int32(144)+int32(38316))])
-										if t301 == 0 {
-											goto l100
+										t323 := int32(mem[uint32(v15*int32(144)+int32(38316))])
+										if t323 == 0 {
+											goto l104
 										}
-										t302 := int32(mem[uint64(uint32(v1+v15))+15140])
-										v16 = t302
+										t324 := int32(mem[uint64(uint32(v1+v15))+15144])
+										v16 = t324
 										if v16 == 0 {
-											goto l100
+											goto l104
 										}
 										v2 = int32(4)
-										t303 := int32(load32(mem, uint32(v3+int32(10624))))
-										v3 = t303
-										t304 := int32(load32(mem, uint32(v3+int32(11124))))
-										v22 = t304
-										t305 := int32(load32(mem, uint32(v1+v16*int32(144)+int32(-116))))
-										if uint32(v22) > uint32(t305) {
-											goto l100
+										t325 := int32(load32(mem, uint32(v3+int32(10624))))
+										v3 = t325
+										t326 := int32(load32(mem, uint32(v3+int32(11124))))
+										v22 = t326
+										t327 := int32(load32(mem, uint32(v1+v16*int32(144)+int32(-116))))
+										if uint32(v22) > uint32(t327) {
+											goto l104
 										}
 										v2 = int32(6)
 										v15 = v1 + v15<<3
-										t306 := int64(load64(mem, uint64(uint32(v15))+11456))
-										v13 = t306
-										t307 := v13
+										t328 := int64(load64(mem, uint64(uint32(v15))+11456))
+										v13 = t328
+										t329 := v13
 										v17 = int64(uint32(v22))
-										if uint64(t307) < uint64(v17) {
-											goto l100
+										if uint64(t329) < uint64(v17) {
+											goto l104
 										}
-										t308 := int64(load64(mem, uint64(uint32(v15))+11968))
-										v12 = t308
+										t330 := int64(load64(mem, uint64(uint32(v15))+11968))
+										v12 = t330
 										if v12 == 0 {
-											goto l100
+											goto l104
 										}
-										t309 := int32(load32(mem, uint32(v3+int32(11128))))
-										v16 = t309
-										t310 := int32(load32(mem, uint32(v3+int32(11120))))
-										v25 = t310
-										t311 := int32(load32(mem, uint32(v3+int32(11116))))
-										v26 = t311
-										t312 := int32(load32(mem, uint32(v3+int32(11112))))
-										v27 = t312
+										t331 := int32(load32(mem, uint32(v3+int32(11128))))
+										v16 = t331
+										t332 := int32(load32(mem, uint32(v3+int32(11120))))
+										v25 = t332
+										t333 := int32(load32(mem, uint32(v3+int32(11116))))
+										v26 = t333
+										t334 := int32(load32(mem, uint32(v3+int32(11112))))
+										v27 = t334
 										{
-											t313 := int32(load32(mem, uint64(uint32(v1))+14528))
-											v23 = t313
+											t335 := int32(load32(mem, uint64(uint32(v1))+14528))
+											v23 = t335
 											if v23 == 0 {
-												goto l101
+												goto l105
 											}
 											v2 = int32(2)
-											t314 := int32(mem[uint64(uint32(v1))+15108])
-											if t314 != 0 {
-												goto l100
+											t336 := int32(mem[uint64(uint32(v1))+15112])
+											if t336 != 0 {
+												goto l104
 											}
 											if v14 == v23 {
-												goto l100
+												goto l104
 											}
-											goto l102
+											goto l106
 										}
-									l101:
+									l105:
 										v2 = int32(2)
-										t315 := int32(load32(mem, uint64(uint32(v1))+9252))
-										if t315 != int32(5) {
-											goto l100
+										t337 := int32(load32(mem, uint64(uint32(v1))+9252))
+										if t337 != int32(5) {
+											goto l104
 										}
-										t316 := int32(load32(mem, uint64(uint32(v1))+9236))
-										if t316 != 0 {
-											goto l100
+										t338 := int32(load32(mem, uint64(uint32(v1))+9236))
+										if t338 != 0 {
+											goto l104
 										}
 										if v14 == 0 {
-											goto l100
+											goto l104
 										}
-										t317 := int32(mem[uint64(uint32(v1))+15108])
-										if t317 == 0 {
-											goto l102
+										t339 := int32(mem[uint64(uint32(v1))+15112])
+										if t339 == 0 {
+											goto l106
 										}
-										t318 := int32(load32(mem, uint64(uint32(v1))+14824))
-										if v14 != t318 {
-											goto l102
+										t340 := int32(load32(mem, uint64(uint32(v1))+14824))
+										if v14 != t340 {
+											goto l106
 										}
 									}
-								l100:
+								l104:
 									mem[uint64(uint32(v4))+7] = byte(i32(0))
 									store16(mem, uint64(uint32(v4))+5, uint16(i32(0)))
 									mem[uint64(uint32(v4))+4] = byte(v2)
@@ -2211,125 +2294,125 @@ l0:
 									mem[uint32(v19+int32(62420))] = byte(i32(1))
 									goto l31
 								case 5:
-									t319 := int32(load32(mem, uint32(v3+int32(10608))))
-									v3 = t319
+									t341 := int32(load32(mem, uint32(v3+int32(10608))))
+									v3 = t341
 									if v3 == 0 {
-										goto l103
+										goto l107
 									}
-									v15 = v1 + int32(15536)
+									v15 = v1 + int32(15544)
 									v21 = int32(0)
 									v19 = int32(3)
 									v14 = int32(-19456)
-								l108:
+								l112:
 									{
 										v2 = v1 + v14
-										t320 := int32(load32(mem, uint32(v2+int32(35268))))
-										if t320 == v3 {
+										t342 := int32(load32(mem, uint32(v2+int32(35276))))
+										if t342 == v3 {
 											v3 = v15 + v21*int32(304)
 											v19 = v19 + int32(-3)
-											goto l109
+											goto l113
 										}
-										t321 := int32(load32(mem, uint32(v2+int32(35572))))
-										if t321 == v3 {
+										t343 := int32(load32(mem, uint32(v2+int32(35580))))
+										if t343 == v3 {
 											v3 = v15 + (v21|int32(1))*int32(304)
 											v19 = v19 + int32(-2)
-											goto l109
+											goto l113
 										}
-										t322 := int32(load32(mem, uint32(v2+int32(35876))))
-										if t322 == v3 {
+										t344 := int32(load32(mem, uint32(v2+int32(35884))))
+										if t344 == v3 {
 											v3 = v15 + (v21|int32(2))*int32(304)
 											v19 = v19 + int32(-1)
-											goto l109
+											goto l113
 										}
-										t323 := int32(load32(mem, uint32(v2+int32(36180))))
-										if t323 == v3 {
-											goto l107
+										t345 := int32(load32(mem, uint32(v2+int32(36188))))
+										if t345 == v3 {
+											goto l111
 										}
 										v19 = v19 + int32(4)
 										v21 = v21 + int32(4)
 										v14 = v14 + int32(1216)
 										if v14 == 0 {
-											goto l103
+											goto l107
 										}
-										goto l108
+										goto l112
 									}
-								l107:
-									v3 = v2 + int32(35904)
-								l109:
-									t324 := int64(load64(mem, uint64(uint32(v3))+268))
-									v17 = t324
+								l111:
+									v3 = v2 + int32(35912)
+								l113:
+									t346 := int64(load64(mem, uint64(uint32(v3))+268))
+									v17 = t346
 									store64(mem, uint64(uint32(v3))+272, uint64(0))
 									store64(mem, uint32(v4), uint64(v17))
 									{
-										t325 := int32(mem[uint64(uint32(v3))+297])
-										if t325 == 0 {
-											goto l110
+										t347 := int32(mem[uint64(uint32(v3))+297])
+										if t347 == 0 {
+											goto l114
 										}
-										t326 := int64(load32(mem, uint32(v3)))
-										v17 = t326
+										t348 := int64(load32(mem, uint32(v3)))
+										v17 = t348
 										{
-											t327 := int32(load32(mem, uint64(uint32(v1))+16))
-											if t327&int32(-2) == int32(12) {
-												goto l111
+											t349 := int32(load32(mem, uint64(uint32(v1))+16))
+											if t349&int32(-2) == int32(12) {
+												goto l115
 											}
 											v13 = int64(0)
 											{
 												{
-													t328 := int32(load32(mem, uint64(uint32(v1))+9252))
-													if t328 == int32(3) {
-														goto l112
+													t350 := int32(load32(mem, uint64(uint32(v1))+9252))
+													if t350 == int32(3) {
+														goto l116
 													}
 													v12 = int64(0)
-													goto l113
+													goto l117
 												}
-											l112:
+											l116:
 												v12 = int64(0)
-												t329 := int32(load32(mem, uint64(uint32(v1))+15128))
-												if t329 != v19+int32(1) {
-													goto l113
+												t351 := int32(load32(mem, uint64(uint32(v1))+15132))
+												if t351 != v19+int32(1) {
+													goto l117
 												}
-												t330 := int64(load32(mem, uint64(uint32(v1))+15136))
-												v12 = t330
-												t331 := int64(load32(mem, uint64(uint32(v1))+15132))
-												v13 = t331
+												t352 := int64(load32(mem, uint64(uint32(v1))+15140))
+												v12 = t352
+												t353 := int64(load32(mem, uint64(uint32(v1))+15136))
+												v13 = t353
 											}
-										l113:
+										l117:
 											{
 												{
 													v2 = v1 + v19<<3
-													t332 := int64(load64(mem, uint64(uint32(v2))+9408))
-													v18 = t332 + v17
+													t354 := int64(load64(mem, uint64(uint32(v2))+9408))
+													v18 = t354 + v17
 													v13 = v18 + v13
-													t333 := int64(load64(mem, uint64(uint32(v2))+10432))
-													if uint64(v13) > uint64(t333) {
-														goto l114
+													t355 := int64(load64(mem, uint64(uint32(v2))+10432))
+													if uint64(v13) > uint64(t355) {
+														goto l118
 													}
-													t334 := int64(load64(mem, uint64(uint32(v2))+9920))
-													v10 = t334 + int64(1)
+													t356 := int64(load64(mem, uint64(uint32(v2))+9920))
+													v10 = t356 + int64(1)
 													v12 = v10 + v12
-													t335 := int64(load64(mem, uint64(uint32(v2))+10944))
-													if uint64(v12) > uint64(t335) {
-														goto l114
+													t357 := int64(load64(mem, uint64(uint32(v2))+10944))
+													if uint64(v12) > uint64(t357) {
+														goto l118
 													}
-													t336 := v13
+													t358 := v13
 													v14 = v19*int32(144) + int32(38304)
-													t337 := int64(load32(mem, uint32(v14)))
-													if uint64(t336) > uint64(t337) {
-														goto l114
+													t359 := int64(load32(mem, uint32(v14)))
+													if uint64(t358) > uint64(t359) {
+														goto l118
 													}
-													t338 := int64(load32(mem, uint64(uint32(v14))+4))
-													if uint64(v12) <= uint64(t338) {
-														goto l115
+													t360 := int64(load32(mem, uint64(uint32(v14))+4))
+													if uint64(v12) <= uint64(t360) {
+														goto l119
 													}
 												}
-											l114:
-												store32(mem, uint64(uint32(v1))+35016, uint32(6))
+											l118:
+												store32(mem, uint64(uint32(v1))+35024, uint32(6))
 												store32(mem, uint64(uint32(v1))+16, uint32(12))
-												store64(mem, uint64(uint32(v1))+35008, uint64(0))
-												store32(mem, uint64(uint32(v1))+15512, uint32(0))
+												store64(mem, uint64(uint32(v1))+35016, uint64(0))
+												store32(mem, uint64(uint32(v1))+15520, uint32(0))
 												store32(mem, uint64(uint32(v1))+4, uint32(0))
-												t339 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-												v2 = t339
+												t361 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+												v2 = t361
 												store32(mem, uint64(uint32(i32(0)))+47592, uint32(v2+int32(1)))
 												v2 = v2 << 5
 												mem[uint32(v2+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -2338,118 +2421,118 @@ l0:
 												mem[uint32(v2+int32(11412))] = byte(v11)
 												store32(mem, uint32(v2+int32(11408)), uint32(0))
 												store64(mem, uint32(v2+int32(11400)), uint64(3))
-												t340 := int32(load32(mem, uint32(v1)))
-												t341 := v2 + int32(11416)
-												v14 = t340
-												mem[uint32(t341)] = byte(v14)
+												t362 := int32(load32(mem, uint32(v1)))
+												t363 := v2 + int32(11416)
+												v14 = t362
+												mem[uint32(t363)] = byte(v14)
 												store64(mem, uint32(v2+int32(11420)), uint64(0))
 												store32(mem, uint32(v2+int32(11428)), uint32(0))
 												mem[uint32(v2+int32(11419))] = byte(int32(uint32(v14) >> 24))
 												mem[uint32(v2+int32(11418))] = byte(int32(uint32(v14) >> 16))
 												mem[uint32(v2+int32(11417))] = byte(int32(uint32(v14) >> 8))
-												goto l111
+												goto l115
 											}
-										l115:
+										l119:
 											store64(mem, uint32(v2+int32(9920)), uint64(v10))
 											store64(mem, uint32(v2+int32(9408)), uint64(v18))
 										}
-									l111:
+									l115:
 										mem[uint64(uint32(v3))+297] = byte(i32(0))
 										store64(mem, uint64(uint32(v3))+288, uint64(0))
 										store32(mem, uint64(uint32(v3))+280, uint32(0))
 										store32(mem, uint64(uint32(v3))+272, uint32(0))
 										store32(mem, uint64(uint32(v3))+8, uint32(0))
 										store64(mem, uint32(v3), uint64(0))
-										t342 := int64(load64(mem, uint64(uint32(v1))+15528))
-										store64(mem, uint64(uint32(v1))+15528, uint64(t342-v17))
+										t364 := int64(load64(mem, uint64(uint32(v1))+15536))
+										store64(mem, uint64(uint32(v1))+15536, uint64(t364-v17))
 									}
-								l110:
+								l114:
 									{
-										t343 := int32(mem[uint64(uint32(v1))+15520])
-										if t343 == 0 {
-											goto l116
+										t365 := int32(mem[uint64(uint32(v1))+15528])
+										if t365 == 0 {
+											goto l120
 										}
-										t344 := int32(load32(mem, uint64(uint32(v1))+16))
-										if t344 != int32(13) {
-											goto l116
+										t366 := int32(load32(mem, uint64(uint32(v1))+16))
+										if t366 != int32(13) {
+											goto l120
 										}
 										v2 = int32(0)
 										v14 = int32(0)
-									l117:
+									l121:
 										{
-											t345 := v14
+											t367 := v14
 											v3 = v1 + v2
-											t346 := int32(load32(mem, uint32(v3+int32(15812))))
-											var p347 int32
-											if t346 != int32(0) {
-												p347 = 1
+											t368 := int32(load32(mem, uint32(v3+int32(15820))))
+											var p369 int32
+											if t368 != int32(0) {
+												p369 = 1
 											}
-											t348 := int32(load32(mem, uint32(v3+int32(16116))))
-											t349 := t345 + p347
-											var p350 int32
-											if t348 != int32(0) {
-												p350 = 1
+											t370 := int32(load32(mem, uint32(v3+int32(16124))))
+											t371 := t367 + p369
+											var p372 int32
+											if t370 != int32(0) {
+												p372 = 1
 											}
-											t351 := int32(load32(mem, uint32(v3+int32(16420))))
-											t352 := t349 + p350
-											var p353 int32
-											if t351 != int32(0) {
-												p353 = 1
+											t373 := int32(load32(mem, uint32(v3+int32(16428))))
+											t374 := t371 + p372
+											var p375 int32
+											if t373 != int32(0) {
+												p375 = 1
 											}
-											t354 := int32(load32(mem, uint32(v3+int32(16724))))
-											t355 := t352 + p353
-											var p356 int32
-											if t354 != int32(0) {
-												p356 = 1
+											t376 := int32(load32(mem, uint32(v3+int32(16732))))
+											t377 := t374 + p375
+											var p378 int32
+											if t376 != int32(0) {
+												p378 = 1
 											}
-											v14 = t355 + p356
+											v14 = t377 + p378
 											v2 = v2 + int32(1216)
 											if v2 != int32(19456) {
-												goto l117
+												goto l121
 											}
 										}
 										if v14 != 0 {
-											goto l116
+											goto l120
 										}
-										mem[uint64(uint32(v1))+15520] = byte(i32(0))
-										t357 := int64(load64(mem, uint64(uint32(i32(0)))+2289136))
-										t358 := int64(load64(mem, uint64(uint32(i32(0)))+47520))
-										store64(mem, uint64(uint32(i32(0)))+2289136, uint64(t357-t358))
-										t359 := int64(load64(mem, uint64(uint32(i32(0)))+2289144))
-										t360 := int64(load64(mem, uint64(uint32(i32(0)))+47528))
-										store64(mem, uint64(uint32(i32(0)))+2289144, uint64(t359-t360))
-										t361 := int64(load64(mem, uint64(uint32(i32(0)))+0x22ee00))
-										t362 := int64(load64(mem, uint64(uint32(i32(0)))+47536))
-										store64(mem, uint64(uint32(i32(0)))+0x22ee00, uint64(t361-t362))
+										mem[uint64(uint32(v1))+15528] = byte(i32(0))
+										t379 := int64(load64(mem, uint64(uint32(i32(0)))+2289648))
+										t380 := int64(load64(mem, uint64(uint32(i32(0)))+47520))
+										store64(mem, uint64(uint32(i32(0)))+2289648, uint64(t379-t380))
+										t381 := int64(load64(mem, uint64(uint32(i32(0)))+2289656))
+										t382 := int64(load64(mem, uint64(uint32(i32(0)))+47528))
+										store64(mem, uint64(uint32(i32(0)))+2289656, uint64(t381-t382))
+										t383 := int64(load64(mem, uint64(uint32(i32(0)))+2289664))
+										t384 := int64(load64(mem, uint64(uint32(i32(0)))+47536))
+										store64(mem, uint64(uint32(i32(0)))+2289664, uint64(t383-t384))
 									}
-								l116:
+								l120:
 									m._emit(int32(11), v11, int32(0), int32(0), v4, int32(8))
 									mem = m.memory
-									t363 := int32(load32(mem, uint64(uint32(v1))+16))
-									if t363&int32(-2) == int32(12) {
+									t385 := int32(load32(mem, uint64(uint32(v1))+16))
+									if t385&int32(-2) == int32(12) {
 										goto l31
 									}
 									m._start_credit_write(v11)
 									mem = m.memory
 									{
-										t364 := int32(load32(mem, uint64(uint32(v1))+16))
-										switch t364 + int32(-5) {
+										t386 := int32(load32(mem, uint64(uint32(v1))+16))
+										switch t386 + int32(-5) {
 										default:
 											goto l31
 										case 4:
 											store32(mem, uint64(uint32(v1))+16, uint32(5))
-											t365 := m._data_header(v11, v1+int32(34992))
+											t387 := m._data_header(v11, v1+int32(35000))
 											mem = m.memory
-											if t365 != 0 {
+											if t387 != 0 {
 												goto l31
 											}
-											store32(mem, uint64(uint32(v1))+35016, uint32(6))
+											store32(mem, uint64(uint32(v1))+35024, uint32(6))
 											store32(mem, uint64(uint32(v1))+16, uint32(12))
-											store64(mem, uint64(uint32(v1))+35008, uint64(0))
-											store32(mem, uint64(uint32(v1))+15512, uint32(0))
+											store64(mem, uint64(uint32(v1))+35016, uint64(0))
+											store32(mem, uint64(uint32(v1))+15520, uint32(0))
 											store32(mem, uint64(uint32(v1))+4, uint32(0))
-											t366 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-											v3 = t366
+											t388 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+											v3 = t388
 											store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 											v3 = v3 << 5
 											mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -2458,10 +2541,10 @@ l0:
 											mem[uint32(v3+int32(11412))] = byte(v11)
 											store32(mem, uint32(v3+int32(11408)), uint32(0))
 											store64(mem, uint32(v3+int32(11400)), uint64(3))
-											t367 := int32(load32(mem, uint32(v1)))
-											t368 := v3 + int32(11416)
-											v1 = t367
-											mem[uint32(t368)] = byte(v1)
+											t389 := int32(load32(mem, uint32(v1)))
+											t390 := v3 + int32(11416)
+											v1 = t389
+											mem[uint32(t390)] = byte(v1)
 											store64(mem, uint32(v3+int32(11420)), uint64(0))
 											store32(mem, uint32(v3+int32(11428)), uint32(0))
 											mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -2469,13 +2552,13 @@ l0:
 											mem[uint32(v3+int32(11417))] = byte(int32(uint32(v1) >> 8))
 											goto l31
 										case 0:
-											t369 := int32(load32(mem, uint64(uint32(v1))+4))
-											if t369 != 0 {
+											t391 := int32(load32(mem, uint64(uint32(v1))+4))
+											if t391 != 0 {
 												goto l31
 											}
 											store32(mem, uint64(uint32(v1))+8, uint32(12))
-											t370 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
-											v3 = t370 + int32(1)
+											t392 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
+											v3 = t392 + int32(1)
 											store32(mem, uint64(uint32(i32(0)))+47576, uint32(v3))
 											store32(mem, uint64(uint32(v1))+4, uint32(v3))
 											store32(mem, uint64(uint32(v4))+284, uint32(12))
@@ -2487,111 +2570,112 @@ l0:
 								case 4:
 									{
 										{
-											t371 := int32(load32(mem, uint64(uint32(v1))+16))
-											v2 = t371
+											t393 := int32(load32(mem, uint64(uint32(v1))+16))
+											v2 = t393
 											if v2 != int32(12) {
-												goto l120
+												goto l124
 											}
-											t372 := int32(load32(mem, uint64(uint32(v1))+35016))
-											v16 = t372
-											goto l121
+											t394 := int32(load32(mem, uint64(uint32(v1))+35024))
+											v16 = t394
+											goto l125
 										}
-									l120:
-										t373 := int32(load32(mem, uint32(v3+int32(10624))))
-										t374 := int32(load32(mem, uint32(t373+int32(11112))))
-										v16 = t374
+									l124:
+										t395 := int32(load32(mem, uint32(v3+int32(10624))))
+										t396 := int32(load32(mem, uint32(t395+int32(11112))))
+										v16 = t396
 										if v16 != int32(1) {
-											goto l121
+											goto l125
 										}
-										p375 := int32(1)
+										p397 := int32(1)
 										if (v2+int32(-5))&int32(-5) != 0 {
-											p375 = int32(2)
+											p397 = int32(2)
 										}
-										v16 = p375
+										v16 = p397
 									}
-								l121:
-									store32(mem, uint64(uint32(v1))+15512, uint32(0))
+								l125:
+									store32(mem, uint64(uint32(v1))+15520, uint32(0))
 									store32(mem, uint64(uint32(v1))+9236, uint32(0))
 									store32(mem, uint64(uint32(v1))+4, uint32(0))
-									store32(mem, uint64(uint32(v1))+15136, uint32(0))
-									store64(mem, uint64(uint32(v1))+15128, uint64(0))
+									store32(mem, uint64(uint32(v1))+15140, uint32(0))
+									store64(mem, uint64(uint32(v1))+15132, uint64(0))
 									store32(mem, uint64(uint32(v1))+16, uint32(13))
 									{
-										t376 := int32(load32(mem, uint64(uint32(v1))+14528))
-										if t376 == 0 {
-											goto l122
+										t398 := int32(load32(mem, uint64(uint32(v1))+14528))
+										if t398 == 0 {
+											goto l126
 										}
 										m._release_send(v11, int32(2))
 										mem = m.memory
 									}
-								l122:
+								l126:
 									{
-										t377 := int32(mem[uint32(v19+int32(62708))])
-										if t377 == 0 {
-											goto l123
+										t399 := int32(mem[uint32(v19+int32(62712))])
+										if t399 == 0 {
+											goto l127
 										}
 										store32(mem, uint64(uint32(v4))+284, uint32(2))
-										t378 := v4
-										v15 = v19 + int32(62424)
-										t379 := int64(load64(mem, uint64(uint32(v15))+8))
-										store64(mem, uint32(t378), uint64(t379))
-										t380 := int32(load32(mem, uint32(v15)))
-										m._emit(int32(18), v11, t380, int32(0), v4+int32(284), int32(4))
+										t400 := v4
+										v21 = v19 + int32(62424)
+										t401 := int64(load64(mem, uint64(uint32(v21))+8))
+										store64(mem, uint32(t400), uint64(t401))
+										t402 := int32(load32(mem, uint32(v21)))
+										m._emit(int32(18), v11, t402, int32(0), v4+int32(284), int32(4))
 										mem = m.memory
-										t381 := int32(load32(mem, uint32(v15)))
-										t382 := int32(load32(mem, uint64(uint32(v15))+4))
-										m._emit(int32(11), v11, t381, t382, v4, int32(8))
+										t403 := int32(load32(mem, uint32(v21)))
+										t404 := int32(load32(mem, uint64(uint32(v21))+4))
+										m._emit(int32(11), v11, t403, t404, v4, int32(8))
 										mem = m.memory
-										store64(mem, uint64(uint32(v15))+16, uint64(0))
-										store64(mem, uint64(uint32(v15))+8, uint64(0))
-										store64(mem, uint32(v15), uint64(0))
-										mem[uint64(uint32(v15))+284] = byte(i32(0))
+										store32(mem, uint64(uint32(v21))+284, uint32(0))
+										store64(mem, uint64(uint32(v21))+16, uint64(0))
+										store64(mem, uint64(uint32(v21))+8, uint64(0))
+										store64(mem, uint32(v21), uint64(0))
+										mem[uint64(uint32(v21))+288] = byte(i32(0))
 										{
-											t383 := int32(load32(mem, uint64(uint32(v15))+24))
-											v3 = t383
+											t405 := int32(load32(mem, uint64(uint32(v21))+24))
+											v3 = t405
 											if v3 == 0 {
-												goto l124
+												goto l128
 											}
 											v2 = v3 & int32(7)
 											v14 = int32(0)
 											if uint32(v3) < uint32(8) {
-												goto l125
+												goto l129
 											}
-											v21 = v3 & int32(-8)
+											v15 = v3 & int32(-8)
 											v14 = int32(0)
 											v3 = v1
-										l126:
+										l130:
 											{
 												store64(mem, uint32(v3+int32(14876)), uint64(0))
 												store64(mem, uint32(v3+int32(14868)), uint64(0))
 												store64(mem, uint32(v3+int32(14860)), uint64(0))
 												store64(mem, uint32(v3+int32(14852)), uint64(0))
 												v3 = v3 + int32(32)
-												t384 := v21
+												t406 := v15
 												v14 = v14 + int32(8)
-												if t384 != v14 {
-													goto l126
+												if t406 != v14 {
+													goto l130
 												}
 											}
-										l125:
+										l129:
 											if v2 == 0 {
-												goto l124
+												goto l128
 											}
 											v3 = v19 + v14<<2 + int32(62452)
-										l127:
+										l131:
 											store32(mem, uint32(v3), uint32(0))
 											v3 = v3 + int32(4)
 											v2 = v2 + int32(-1)
 											if v2 != 0 {
-												goto l127
+												goto l131
 											}
 										}
-									l124:
-										store32(mem, uint64(uint32(v15))+24, uint32(0))
+									l128:
+										store32(mem, uint64(uint32(v21))+24, uint32(0))
 									}
-								l123:
+								l127:
 									v2 = int32(0)
-								l128:
+								l132:
 									v3 = v1 + v2
 									store64(mem, uint32(v3+int32(14016)), uint64(0))
 									store64(mem, uint32(v3+int32(13504)), uint64(0))
@@ -2605,117 +2689,117 @@ l0:
 									store64(mem, uint32(v3+int32(9408)), uint64(0))
 									v2 = v2 + int32(8)
 									if v2 != int32(512) {
-										goto l128
+										goto l132
 									}
-									store64(mem, uint64(uint32(v1))+35008, uint64(0))
+									store64(mem, uint64(uint32(v1))+35016, uint64(0))
 									v2 = int32(0)
-									store32(mem, uint64(uint32(v1))+15124, uint32(0))
-									store64(mem, uint64(uint32(v1))+15116, uint64(0))
-									mem[uint64(uint32(v1))+15112] = byte(i32(0))
-								l130:
+									store32(mem, uint64(uint32(v1))+15128, uint32(0))
+									store64(mem, uint64(uint32(v1))+15120, uint64(0))
+									mem[uint64(uint32(v1))+15116] = byte(i32(0))
+								l134:
 									{
 										v3 = v1 + v2
-										v14 = v3 + int32(15832)
-										t385 := int32(mem[uint32(v14)])
-										if t385 == 0 {
-											goto l129
+										v14 = v3 + int32(15840)
+										t407 := int32(mem[uint32(v14)])
+										if t407 == 0 {
+											goto l133
 										}
 										mem[uint32(v14)] = byte(i32(0))
-										v14 = v3 + int32(15536)
-										t386 := int64(load32(mem, uint32(v14)))
-										v17 = t386
+										v14 = v3 + int32(15544)
+										t408 := int64(load32(mem, uint32(v14)))
+										v17 = t408
 										store32(mem, uint32(v14), uint32(0))
-										store64(mem, uint32(v3+int32(15824)), uint64(0))
+										store64(mem, uint32(v3+int32(15832)), uint64(0))
+										store32(mem, uint32(v3+int32(15824)), uint32(0))
 										store32(mem, uint32(v3+int32(15816)), uint32(0))
-										store32(mem, uint32(v3+int32(15808)), uint32(0))
-										store64(mem, uint32(v3+int32(15540)), uint64(0))
-										t387 := int64(load64(mem, uint64(uint32(v1))+15528))
-										store64(mem, uint64(uint32(v1))+15528, uint64(t387-v17))
+										store64(mem, uint32(v3+int32(15548)), uint64(0))
+										t409 := int64(load64(mem, uint64(uint32(v1))+15536))
+										store64(mem, uint64(uint32(v1))+15536, uint64(t409-v17))
 									}
-								l129:
+								l133:
 									v2 = v2 + int32(304)
 									if v2 != int32(19456) {
-										goto l130
+										goto l134
 									}
 									{
-										t388 := int32(mem[uint64(uint32(v1))+15520])
-										if t388 == 0 {
-											goto l131
+										t410 := int32(mem[uint64(uint32(v1))+15528])
+										if t410 == 0 {
+											goto l135
 										}
-										t389 := int32(load32(mem, uint64(uint32(v1))+16))
-										if t389 != int32(13) {
-											goto l131
+										t411 := int32(load32(mem, uint64(uint32(v1))+16))
+										if t411 != int32(13) {
+											goto l135
 										}
 										v2 = int32(0)
 										v14 = int32(0)
-									l132:
+									l136:
 										{
-											t390 := v14
+											t412 := v14
 											v3 = v1 + v2
-											t391 := int32(load32(mem, uint32(v3+int32(15812))))
-											var p392 int32
-											if t391 != int32(0) {
-												p392 = 1
+											t413 := int32(load32(mem, uint32(v3+int32(15820))))
+											var p414 int32
+											if t413 != int32(0) {
+												p414 = 1
 											}
-											t393 := int32(load32(mem, uint32(v3+int32(16116))))
-											t394 := t390 + p392
-											var p395 int32
-											if t393 != int32(0) {
-												p395 = 1
+											t415 := int32(load32(mem, uint32(v3+int32(16124))))
+											t416 := t412 + p414
+											var p417 int32
+											if t415 != int32(0) {
+												p417 = 1
 											}
-											t396 := int32(load32(mem, uint32(v3+int32(16420))))
-											t397 := t394 + p395
-											var p398 int32
-											if t396 != int32(0) {
-												p398 = 1
+											t418 := int32(load32(mem, uint32(v3+int32(16428))))
+											t419 := t416 + p417
+											var p420 int32
+											if t418 != int32(0) {
+												p420 = 1
 											}
-											t399 := int32(load32(mem, uint32(v3+int32(16724))))
-											t400 := t397 + p398
-											var p401 int32
-											if t399 != int32(0) {
-												p401 = 1
+											t421 := int32(load32(mem, uint32(v3+int32(16732))))
+											t422 := t419 + p420
+											var p423 int32
+											if t421 != int32(0) {
+												p423 = 1
 											}
-											v14 = t400 + p401
+											v14 = t422 + p423
 											v2 = v2 + int32(1216)
 											if v2 != int32(19456) {
-												goto l132
+												goto l136
 											}
 										}
 										if v14 != 0 {
-											goto l131
+											goto l135
 										}
-										mem[uint64(uint32(v1))+15520] = byte(i32(0))
-										t402 := int64(load64(mem, uint64(uint32(i32(0)))+2289136))
-										t403 := int64(load64(mem, uint64(uint32(i32(0)))+47520))
-										store64(mem, uint64(uint32(i32(0)))+2289136, uint64(t402-t403))
-										t404 := int64(load64(mem, uint64(uint32(i32(0)))+2289144))
-										t405 := int64(load64(mem, uint64(uint32(i32(0)))+47528))
-										store64(mem, uint64(uint32(i32(0)))+2289144, uint64(t404-t405))
-										t406 := int64(load64(mem, uint64(uint32(i32(0)))+0x22ee00))
-										t407 := int64(load64(mem, uint64(uint32(i32(0)))+47536))
-										store64(mem, uint64(uint32(i32(0)))+0x22ee00, uint64(t406-t407))
+										mem[uint64(uint32(v1))+15528] = byte(i32(0))
+										t424 := int64(load64(mem, uint64(uint32(i32(0)))+2289648))
+										t425 := int64(load64(mem, uint64(uint32(i32(0)))+47520))
+										store64(mem, uint64(uint32(i32(0)))+2289648, uint64(t424-t425))
+										t426 := int64(load64(mem, uint64(uint32(i32(0)))+2289656))
+										t427 := int64(load64(mem, uint64(uint32(i32(0)))+47528))
+										store64(mem, uint64(uint32(i32(0)))+2289656, uint64(t426-t427))
+										t428 := int64(load64(mem, uint64(uint32(i32(0)))+2289664))
+										t429 := int64(load64(mem, uint64(uint32(i32(0)))+47536))
+										store64(mem, uint64(uint32(i32(0)))+2289664, uint64(t428-t429))
 									}
-								l131:
+								l135:
 									store32(mem, uint32(v4), uint32(v16))
 									m._emit(int32(12), v11, int32(0), int32(0), v4, int32(4))
 									mem = m.memory
 									goto l31
 								case 6:
-									t408 := int64(load64(mem, uint64(uint32(v1))+35008))
-									if t408 == 0 {
+									t430 := int64(load64(mem, uint64(uint32(v1))+35016))
+									if t430 == 0 {
 										goto l31
 									}
-									t409 := int32(load32(mem, uint32(v1)))
-									if v2 != t409 {
+									t431 := int32(load32(mem, uint32(v1)))
+									if v2 != t431 {
 										goto l31
 									}
-									store32(mem, uint64(uint32(v1))+35016, uint32(7))
+									store32(mem, uint64(uint32(v1))+35024, uint32(7))
 									store32(mem, uint64(uint32(v1))+16, uint32(12))
-									store64(mem, uint64(uint32(v1))+35008, uint64(0))
-									store32(mem, uint64(uint32(v1))+15512, uint32(0))
+									store64(mem, uint64(uint32(v1))+35016, uint64(0))
+									store32(mem, uint64(uint32(v1))+15520, uint32(0))
 									store32(mem, uint64(uint32(v1))+4, uint32(0))
-									t410 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-									v3 = t410
+									t432 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+									v3 = t432
 									store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 									v3 = v3 << 5
 									store32(mem, uint32(v3+int32(11428)), uint32(0))
@@ -2732,28 +2816,28 @@ l0:
 									store64(mem, uint32(v3+int32(11400)), uint64(3))
 									goto l31
 								case 7:
-									t411 := int32(load32(mem, uint32(v1)))
-									if v2 != t411 {
+									t433 := int32(load32(mem, uint32(v1)))
+									if v2 != t433 {
 										goto l31
 									}
-									t412 := int32(load32(mem, uint32(v3+int32(10620))))
-									v14 = t412*int32(304) + v1 + int32(15232)
-									t413 := int32(mem[uint64(uint32(v14))+296])
-									if t413 == 0 {
+									t434 := int32(load32(mem, uint32(v3+int32(10620))))
+									v14 = t434*int32(304) + v1 + int32(15240)
+									t435 := int32(mem[uint64(uint32(v14))+296])
+									if t435 == 0 {
 										goto l31
 									}
-									t414 := int32(load32(mem, uint64(uint32(v14))+280))
-									t415 := int32(load32(mem, uint32(v3+int32(10608))))
-									if t414 != t415 {
+									t436 := int32(load32(mem, uint64(uint32(v14))+280))
+									t437 := int32(load32(mem, uint32(v3+int32(10608))))
+									if t436 != t437 {
 										goto l31
 									}
-									store32(mem, uint64(uint32(v1))+35016, uint32(7))
+									store32(mem, uint64(uint32(v1))+35024, uint32(7))
 									store32(mem, uint64(uint32(v1))+16, uint32(12))
-									store64(mem, uint64(uint32(v1))+35008, uint64(0))
-									store32(mem, uint64(uint32(v1))+15512, uint32(0))
+									store64(mem, uint64(uint32(v1))+35016, uint64(0))
+									store32(mem, uint64(uint32(v1))+15520, uint32(0))
 									store32(mem, uint64(uint32(v1))+4, uint32(0))
-									t416 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-									v3 = t416
+									t438 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+									v3 = t438
 									store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 									v3 = v3 << 5
 									store32(mem, uint32(v3+int32(11428)), uint32(0))
@@ -2770,14 +2854,14 @@ l0:
 									store64(mem, uint32(v3+int32(11400)), uint64(3))
 									goto l31
 								}
-							l103:
-								store32(mem, uint64(uint32(v1))+35016, uint32(6))
+							l107:
+								store32(mem, uint64(uint32(v1))+35024, uint32(6))
 								store32(mem, uint64(uint32(v1))+16, uint32(12))
-								store64(mem, uint64(uint32(v1))+35008, uint64(0))
-								store32(mem, uint64(uint32(v1))+15512, uint32(0))
+								store64(mem, uint64(uint32(v1))+35016, uint64(0))
+								store32(mem, uint64(uint32(v1))+15520, uint32(0))
 								store32(mem, uint64(uint32(v1))+4, uint32(0))
-								t417 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-								v3 = t417
+								t439 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+								v3 = t439
 								store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 								v3 = v3 << 5
 								mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -2786,10 +2870,10 @@ l0:
 								mem[uint32(v3+int32(11412))] = byte(v11)
 								store32(mem, uint32(v3+int32(11408)), uint32(0))
 								store64(mem, uint32(v3+int32(11400)), uint64(3))
-								t418 := int32(load32(mem, uint32(v1)))
-								t419 := v3 + int32(11416)
-								v1 = t418
-								mem[uint32(t419)] = byte(v1)
+								t440 := int32(load32(mem, uint32(v1)))
+								t441 := v3 + int32(11416)
+								v1 = t440
+								mem[uint32(t441)] = byte(v1)
 								store64(mem, uint32(v3+int32(11420)), uint64(0))
 								store32(mem, uint32(v3+int32(11428)), uint32(0))
 								mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -2797,13 +2881,13 @@ l0:
 								mem[uint32(v3+int32(11417))] = byte(int32(uint32(v1) >> 8))
 								goto l31
 							}
-						l102:
+						l106:
 							store64(mem, uint32(v15+int32(11968)), uint64(v12+int64(-1)))
 							store64(mem, uint32(v15+int32(11456)), uint64(v13-v17))
-							t420 := int64(load64(mem, uint64(uint32(v15))+12480))
-							store64(mem, uint64(uint32(v15))+12480, uint64(t420+v17))
-							t421 := int64(load64(mem, uint64(uint32(v15))+12992))
-							store64(mem, uint64(uint32(v15))+12992, uint64(t421+int64(1)))
+							t442 := int64(load64(mem, uint64(uint32(v15))+12480))
+							store64(mem, uint64(uint32(v15))+12480, uint64(t442+v17))
+							t443 := int64(load64(mem, uint64(uint32(v15))+12992))
+							store64(mem, uint64(uint32(v15))+12992, uint64(t443+int64(1)))
 							if v23 == 0 {
 								store32(mem, uint64(uint32(v1))+14552, uint32(v16))
 								store32(mem, uint64(uint32(v1))+14548, uint32(v22))
@@ -2814,54 +2898,54 @@ l0:
 								store32(mem, uint64(uint32(v1))+14528, uint32(v14))
 								{
 									if v16 == 0 {
-										goto l138
+										goto l142
 									}
 									v21 = v16 & int32(3)
 									v15 = int32(0)
 									if uint32(v16) < uint32(4) {
-										goto l139
+										goto l143
 									}
 									v23 = v3 + int32(1072)
 									v25 = v16 & int32(-4)
 									v2 = int32(0)
 									v15 = int32(0)
-								l140:
+								l144:
 									{
 										v16 = v1 + v2
-										t428 := v16 + int32(14556)
+										t450 := v16 + int32(14556)
 										v22 = v23 + v2
-										t429 := int64(load64(mem, uint32(v22+int32(10060))))
-										store64(mem, uint32(t428), uint64(t429))
-										t430 := int64(load64(mem, uint32(v22+int32(10068))))
-										store64(mem, uint32(v16+int32(14564)), uint64(t430))
+										t451 := int64(load64(mem, uint32(v22+int32(10060))))
+										store64(mem, uint32(t450), uint64(t451))
+										t452 := int64(load64(mem, uint32(v22+int32(10068))))
+										store64(mem, uint32(v16+int32(14564)), uint64(t452))
 										v2 = v2 + int32(16)
-										t431 := v25
+										t453 := v25
 										v15 = v15 + int32(4)
-										if t431 != v15 {
-											goto l140
+										if t453 != v15 {
+											goto l144
 										}
 									}
-								l139:
+								l143:
 									if v21 == 0 {
-										goto l138
+										goto l142
 									}
-									t432 := v19
+									t454 := v19
 									v15 = v15 << 2
-									v2 = t432 + v15 + int32(62156)
+									v2 = t454 + v15 + int32(62156)
 									v3 = v3 + v15 + int32(11132)
-								l141:
+								l145:
 									{
-										t433 := int32(load32(mem, uint32(v3)))
-										store32(mem, uint32(v2), uint32(t433))
+										t455 := int32(load32(mem, uint32(v3)))
+										store32(mem, uint32(v2), uint32(t455))
 										v3 = v3 + int32(4)
 										v2 = v2 + int32(4)
 										v21 = v21 + int32(-1)
 										if v21 != 0 {
-											goto l141
+											goto l145
 										}
 									}
 								}
-							l138:
+							l142:
 								mem[uint64(uint32(v1))+14820] = byte(i32(0))
 								store32(mem, uint64(uint32(v1))+14812, uint32(0))
 								store64(mem, uint32(v4), uint64(1))
@@ -2870,36 +2954,36 @@ l0:
 								store32(mem, uint64(uint32(v1))+9252, uint32(4))
 								{
 									{
-										t434 := int32(load32(mem, uint64(uint32(v1))+14812))
-										v3 = t434
+										t456 := int32(load32(mem, uint64(uint32(v1))+14812))
+										v3 = t456
 										if v3 == 0 {
-											goto l142
+											goto l146
 										}
-										t435 := int32(load32(mem, uint64(uint32(v1))+14548))
-										v3 = t435 - v3
-										p436 := int32(0x4000)
+										t457 := int32(load32(mem, uint64(uint32(v1))+14548))
+										v3 = t457 - v3
+										p458 := int32(0x4000)
 										if uint32(v3) < uint32(0x4000) {
-											p436 = v3
+											p458 = v3
 										}
-										v3 = p436
+										v3 = p458
 										v2 = int32(12)
-										goto l143
+										goto l147
 									}
-								l142:
-									t437 := int32(load32(mem, uint64(uint32(v1))+14548))
-									v3 = t437
-									t438 := int32(load32(mem, uint64(uint32(v1))+14552))
-									t439 := v3
-									v2 = t438 << 2
+								l146:
+									t459 := int32(load32(mem, uint64(uint32(v1))+14548))
+									v3 = t459
+									t460 := int32(load32(mem, uint64(uint32(v1))+14552))
+									t461 := v3
+									v2 = t460 << 2
 									v14 = int32(16380) - v2
-									p440 := v14
+									p462 := v14
 									if uint32(v3) < uint32(v14) {
-										p440 = t439
+										p462 = t461
 									}
-									v3 = p440
+									v3 = p462
 									v2 = v2 + int32(16)
 								}
-							l143:
+							l147:
 								store32(mem, uint64(uint32(v1))+9248, uint32(0))
 								store32(mem, uint64(uint32(v1))+14816, uint32(v3))
 								store32(mem, uint64(uint32(v1))+9244, uint32(v2+v3))
@@ -2914,140 +2998,140 @@ l0:
 							store32(mem, uint64(uint32(v1))+14832, uint32(v27))
 							store32(mem, uint64(uint32(v1))+14828, uint32(v21))
 							store32(mem, uint64(uint32(v1))+14824, uint32(v14))
-							mem[uint64(uint32(v1))+15108] = byte(i32(1))
+							mem[uint64(uint32(v1))+15112] = byte(i32(1))
 							{
 								if v16 == 0 {
-									goto l134
+									goto l138
 								}
 								v21 = v16 & int32(3)
 								v15 = int32(0)
 								if uint32(v16) < uint32(4) {
-									goto l135
+									goto l139
 								}
 								v23 = v3 + int32(1072)
 								v25 = v16 & int32(-4)
 								v2 = int32(0)
 								v15 = int32(0)
-							l136:
+							l140:
 								{
 									v16 = v1 + v2
-									t422 := v16 + int32(14852)
+									t444 := v16 + int32(14852)
 									v22 = v23 + v2
-									t423 := int64(load64(mem, uint32(v22+int32(10060))))
-									store64(mem, uint32(t422), uint64(t423))
-									t424 := int64(load64(mem, uint32(v22+int32(10068))))
-									store64(mem, uint32(v16+int32(14860)), uint64(t424))
+									t445 := int64(load64(mem, uint32(v22+int32(10060))))
+									store64(mem, uint32(t444), uint64(t445))
+									t446 := int64(load64(mem, uint32(v22+int32(10068))))
+									store64(mem, uint32(v16+int32(14860)), uint64(t446))
 									v2 = v2 + int32(16)
-									t425 := v25
+									t447 := v25
 									v15 = v15 + int32(4)
-									if t425 != v15 {
-										goto l136
+									if t447 != v15 {
+										goto l140
 									}
 								}
-							l135:
+							l139:
 								if v21 == 0 {
-									goto l134
+									goto l138
 								}
-								t426 := v19
+								t448 := v19
 								v2 = v15 << 2
-								v1 = t426 + v2 + int32(62452)
+								v1 = t448 + v2 + int32(62452)
 								v3 = v3 + v2 + int32(11132)
-							l137:
+							l141:
 								{
-									t427 := int32(load32(mem, uint32(v3)))
-									store32(mem, uint32(v1), uint32(t427))
+									t449 := int32(load32(mem, uint32(v3)))
+									store32(mem, uint32(v1), uint32(t449))
 									v3 = v3 + int32(4)
 									v1 = v1 + int32(4)
 									v21 = v21 + int32(-1)
 									if v21 != 0 {
-										goto l137
+										goto l141
 									}
 								}
 							}
-						l134:
+						l138:
 							store64(mem, uint32(v4), uint64(1))
 							m._emit(int32(16), v11, v14, int32(0), v4, int32(8))
 							mem = m.memory
 							goto l31
 						}
-					l94:
+					l98:
 						v3 = v22 << 2
-					l92:
-						t441 := int32(load32(mem, uint64(uint32(v1))+15208))
-						t442 := v1
-						v19 = t441 + int32(-4)
+					l96:
+						t463 := int32(load32(mem, uint64(uint32(v1))+15212))
+						t464 := v1
+						v19 = t463 + int32(-4)
 						v14 = v19 - v3
-						store32(mem, uint64(uint32(t442))+15484, uint32(v14))
+						store32(mem, uint64(uint32(t464))+15492, uint32(v14))
 						if uint64(v17) > uint64(0x1000000) {
-							goto l74
+							goto l78
 						}
-						t443 := v17
+						t465 := v17
 						v15 = v15 + int32(-1)
 						v2 = v15*int32(144) + int32(38304)
-						t444 := int64(load32(mem, uint64(uint32(v2))+8))
-						if uint64(t443) > uint64(t444) {
-							goto l74
+						t466 := int64(load32(mem, uint64(uint32(v2))+8))
+						if uint64(t465) > uint64(t466) {
+							goto l78
 						}
-						t445 := int64(load64(mem, uint64(uint32(v1))+15528))
-						t446 := int64(load64(mem, uint64(uint32(i32(0)))+47520))
-						if uint64(t445+v17) > uint64(t446) {
-							goto l74
+						t467 := int64(load64(mem, uint64(uint32(v1))+15536))
+						t468 := int64(load64(mem, uint64(uint32(i32(0)))+47520))
+						if uint64(t467+v17) > uint64(t468) {
+							goto l78
 						}
 						v15 = v1 + v15<<3
-						t447 := int64(load64(mem, uint64(uint32(v15))+10432))
-						v13 = t447 + v17
-						t448 := int64(load32(mem, uint32(v2)))
-						if uint64(v13) > uint64(t448) {
-							goto l74
+						t469 := int64(load64(mem, uint64(uint32(v15))+10432))
+						v13 = t469 + v17
+						t470 := int64(load32(mem, uint32(v2)))
+						if uint64(v13) > uint64(t470) {
+							goto l78
 						}
-						t449 := int64(load64(mem, uint64(uint32(v15))+10944))
-						v12 = t449 + int64(1)
-						t450 := int64(load32(mem, uint64(uint32(v2))+4))
-						if uint64(v12) > uint64(t450) {
-							goto l74
+						t471 := int64(load64(mem, uint64(uint32(v15))+10944))
+						v12 = t471 + int64(1)
+						t472 := int64(load32(mem, uint64(uint32(v2))+4))
+						if uint64(v12) > uint64(t472) {
+							goto l78
 						}
-						t451 := int64(load64(mem, uint64(uint32(v1))+15216))
-						t452 := int64(load64(mem, uint64(uint32(i32(0)))+38288))
-						if uint64(t451) > uint64(t452^int64(-1)) {
-							goto l74
+						t473 := int64(load64(mem, uint64(uint32(v1))+15224))
+						t474 := int64(load64(mem, uint64(uint32(i32(0)))+38288))
+						if uint64(t473) > uint64(t474^int64(-1)) {
+							goto l78
 						}
-						t453 := v17
+						t475 := v17
 						v18 = int64(uint32(v14))
-						if uint64(t453) < uint64(v18) {
-							goto l74
+						if uint64(t475) < uint64(v18) {
+							goto l78
 						}
 						v2 = v16 & int32(2)
 						if v2 == 0 {
-							goto l144
+							goto l148
 						}
 						if v17 != v18 {
-							goto l74
+							goto l78
 						}
-					l144:
+					l148:
 						if v2 != 0 {
-							goto l145
+							goto l149
 						}
 						if v17 == 0 {
-							goto l74
+							goto l78
 						}
 						if v19 == v3 {
-							goto l74
+							goto l78
 						}
 						if uint64(v17) > uint64(v18) {
-							goto l146
+							goto l150
 						}
-						goto l74
-					l145:
+						goto l78
+					l149:
 						if v17 != int64(0) {
-							goto l146
+							goto l150
 						}
 						if v16 != int32(3) {
-							goto l74
+							goto l78
 						}
 						if v19 != v3 {
-							goto l74
+							goto l78
 						}
-					l146:
+					l150:
 						store64(mem, uint32(v15+int32(10944)), uint64(v12))
 						store64(mem, uint32(v15+int32(10432)), uint64(v13))
 						store32(mem, uint32(v21), uint32(v17))
@@ -3055,14 +3139,14 @@ l0:
 						mem = m.memory
 						goto l31
 					}
-				l74:
-					store32(mem, uint64(uint32(v1))+35016, uint32(6))
+				l78:
+					store32(mem, uint64(uint32(v1))+35024, uint32(6))
 					store32(mem, uint64(uint32(v1))+16, uint32(12))
-					store64(mem, uint64(uint32(v1))+35008, uint64(0))
-					store32(mem, uint64(uint32(v1))+15512, uint32(0))
+					store64(mem, uint64(uint32(v1))+35016, uint64(0))
+					store32(mem, uint64(uint32(v1))+15520, uint32(0))
 					store32(mem, uint64(uint32(v1))+4, uint32(0))
-					t454 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-					v3 = t454
+					t476 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+					v3 = t476
 					store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 					v3 = v3 << 5
 					mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -3071,10 +3155,10 @@ l0:
 					mem[uint32(v3+int32(11412))] = byte(v11)
 					store32(mem, uint32(v3+int32(11408)), uint32(0))
 					store64(mem, uint32(v3+int32(11400)), uint64(3))
-					t455 := int32(load32(mem, uint32(v1)))
-					t456 := v3 + int32(11416)
-					v1 = t455
-					mem[uint32(t456)] = byte(v1)
+					t477 := int32(load32(mem, uint32(v1)))
+					t478 := v3 + int32(11416)
+					v1 = t477
+					mem[uint32(t478)] = byte(v1)
 					store64(mem, uint32(v3+int32(11420)), uint64(0))
 					store32(mem, uint32(v3+int32(11428)), uint32(0))
 					mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -3082,34 +3166,34 @@ l0:
 					mem[uint32(v3+int32(11417))] = byte(int32(uint32(v1) >> 8))
 					goto l31
 				}
-			l86:
+			l90:
 				{
 					{
-						t457 := int64(load32(mem, uint32(v15)))
-						v9 = t457
+						t479 := int64(load32(mem, uint32(v15)))
+						v9 = t479
 						if uint64(v9) < uint64(v13) {
-							goto l147
+							goto l151
 						}
 						if uint64(v12) > uint64(v9-v13) {
-							goto l147
+							goto l151
 						}
-						t458 := int64(load32(mem, uint64(uint32(v15))+4))
-						v6 = t458
+						t480 := int64(load32(mem, uint64(uint32(v15))+4))
+						v6 = t480
 						if uint64(v6) < uint64(v17) {
-							goto l147
+							goto l151
 						}
 						if uint64(v10) <= uint64(v6-v17) {
-							goto l148
+							goto l152
 						}
 					}
-				l147:
-					store32(mem, uint64(uint32(v1))+35016, uint32(6))
+				l151:
+					store32(mem, uint64(uint32(v1))+35024, uint32(6))
 					store32(mem, uint64(uint32(v1))+16, uint32(12))
-					store64(mem, uint64(uint32(v1))+35008, uint64(0))
-					store32(mem, uint64(uint32(v1))+15512, uint32(0))
+					store64(mem, uint64(uint32(v1))+35016, uint64(0))
+					store32(mem, uint64(uint32(v1))+15520, uint32(0))
 					store32(mem, uint64(uint32(v1))+4, uint32(0))
-					t459 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-					v3 = t459
+					t481 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+					v3 = t481
 					store32(mem, uint64(uint32(i32(0)))+47592, uint32(v3+int32(1)))
 					v3 = v3 << 5
 					mem[uint32(v3+int32(11415))] = byte(int32(uint32(v11) >> 24))
@@ -3118,10 +3202,10 @@ l0:
 					mem[uint32(v3+int32(11412))] = byte(v11)
 					store32(mem, uint32(v3+int32(11408)), uint32(0))
 					store64(mem, uint32(v3+int32(11400)), uint64(3))
-					t460 := int32(load32(mem, uint32(v1)))
-					t461 := v3 + int32(11416)
-					v1 = t460
-					mem[uint32(t461)] = byte(v1)
+					t482 := int32(load32(mem, uint32(v1)))
+					t483 := v3 + int32(11416)
+					v1 = t482
+					mem[uint32(t483)] = byte(v1)
 					store64(mem, uint32(v3+int32(11420)), uint64(0))
 					store32(mem, uint32(v3+int32(11428)), uint32(0))
 					mem[uint32(v3+int32(11419))] = byte(int32(uint32(v1) >> 24))
@@ -3129,90 +3213,90 @@ l0:
 					mem[uint32(v3+int32(11417))] = byte(int32(uint32(v1) >> 8))
 					goto l31
 				}
-			l148:
+			l152:
 				{
 					if v14 == 0 {
-						goto l149
+						goto l153
 					}
-					t462 := int32(mem[uint64(uint32(v1))+15112])
-					if t462&int32(255) != 0 {
-						goto l149
+					t484 := int32(mem[uint64(uint32(v1))+15116])
+					if t484&int32(255) != 0 {
+						goto l153
 					}
-					t463 := int32(mem[uint64(uint32(v1))+14820])
-					if t463 == 0 {
-						goto l149
+					t485 := int32(mem[uint64(uint32(v1))+14820])
+					if t485 == 0 {
+						goto l153
 					}
-					t464 := int32(load32(mem, uint64(uint32(v1))+9252))
-					if t464 != int32(4) {
-						goto l149
+					t486 := int32(load32(mem, uint64(uint32(v1))+9252))
+					if t486 != int32(4) {
+						goto l153
 					}
-					t465 := int32(load32(mem, uint64(uint32(v1))+9236))
-					if t465 == 0 {
-						goto l149
+					t487 := int32(load32(mem, uint64(uint32(v1))+9236))
+					if t487 == 0 {
+						goto l153
 					}
-					t466 := int32(load32(mem, uint64(uint32(v1))+14532))
-					if t466 != v19 {
-						goto l149
+					t488 := int32(load32(mem, uint64(uint32(v1))+14532))
+					if t488 != v19 {
+						goto l153
 					}
-					t467 := int32(load32(mem, uint64(uint32(v1))+14816))
-					t468 := int32(load32(mem, uint64(uint32(v1))+14812))
-					t469 := int32(load32(mem, uint64(uint32(v1))+14548))
-					if t467+t468 != t469 {
-						goto l149
+					t489 := int32(load32(mem, uint64(uint32(v1))+14816))
+					t490 := int32(load32(mem, uint64(uint32(v1))+14812))
+					t491 := int32(load32(mem, uint64(uint32(v1))+14548))
+					if t489+t490 != t491 {
+						goto l153
 					}
 					if uint64(v12+v13) < uint64(v18) {
-						goto l149
+						goto l153
 					}
-					t470 := v10 + v17
+					t492 := v10 + v17
 					v13 = int64(uint32(v21))
-					if uint64(t470) < uint64(v13) {
-						goto l149
+					if uint64(t492) < uint64(v13) {
+						goto l153
 					}
-					t471 := v9
+					t493 := v9
 					v17 = v5 - v12
-					if uint64(t471) < uint64(v17) {
-						goto l149
+					if uint64(t493) < uint64(v17) {
+						goto l153
 					}
-					t472 := int64(load64(mem, uint64(uint32(v2))+11456))
-					v12 = t472
+					t494 := int64(load64(mem, uint64(uint32(v2))+11456))
+					v12 = t494
 					if uint64(v12) > uint64(v9-v17) {
-						goto l149
+						goto l153
 					}
 					if uint64(v9-(v17+v12)) < uint64(v18) {
-						goto l149
+						goto l153
 					}
-					t473 := v6
+					t495 := v6
 					v17 = v20 - v10
-					if uint64(t473) < uint64(v17) {
-						goto l149
+					if uint64(t495) < uint64(v17) {
+						goto l153
 					}
-					t474 := int64(load64(mem, uint64(uint32(v2))+11968))
-					v12 = t474
+					t496 := int64(load64(mem, uint64(uint32(v2))+11968))
+					v12 = t496
 					if uint64(v12) > uint64(v6-v17) {
-						goto l149
+						goto l153
 					}
 					if uint64(v6-(v17+v12)) >= uint64(v13) {
-						goto l150
+						goto l154
 					}
 				}
-			l149:
+			l153:
 				m._abort_stream(v11, int32(6))
 				mem = m.memory
 				goto l31
-			l150:
-				store32(mem, uint64(uint32(v1))+15124, uint32(v21))
-				store32(mem, uint64(uint32(v1))+15120, uint32(v3))
-				store32(mem, uint64(uint32(v1))+15116, uint32(v19))
-				mem[uint64(uint32(v1))+15112] = byte(i32(1))
+			l154:
+				store32(mem, uint64(uint32(v1))+15128, uint32(v21))
+				store32(mem, uint64(uint32(v1))+15124, uint32(v3))
+				store32(mem, uint64(uint32(v1))+15120, uint32(v19))
+				mem[uint64(uint32(v1))+15116] = byte(i32(1))
 				store32(mem, uint64(uint32(v1))+16, uint32(11))
 			l31:
 				v8 = v8 + int32(1)
 				if v8 != v0 {
-					goto l151
+					goto l155
 				}
 			}
-			t475 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
-			v3 = t475
+			t497 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
+			v3 = t497
 			goto l1
 		}
 		v3 = int32(0)
@@ -3377,7 +3461,7 @@ func (m *Module) _valid_payload(v0, v1, v2 int32) int32 {
 		if t0 != int32(8) {
 			goto l0
 		}
-		t1 := int32(load32(mem, uint64(uint32(v0))+15512))
+		t1 := int32(load32(mem, uint64(uint32(v0))+15520))
 		v4 = t1
 		if v4 == 0 {
 			goto l0
@@ -3405,17 +3489,17 @@ func (m *Module) _valid_payload(v0, v1, v2 int32) int32 {
 			goto l0
 		}
 		t8 := int32(load32(mem, uint32(v1+int32(11112))))
-		t9 := int32(load32(mem, uint64(uint32(v0))+15492))
+		t9 := int32(load32(mem, uint64(uint32(v0))+15500))
 		if t8 != t9 {
 			goto l0
 		}
 		t10 := int32(load32(mem, uint32(v1+int32(11124))))
-		t11 := int32(load32(mem, uint64(uint32(v0))+15488))
+		t11 := int32(load32(mem, uint64(uint32(v0))+15496))
 		if t10 != t11 {
 			goto l0
 		}
 		t12 := int32(load32(mem, uint32(v1+int32(11128))))
-		t13 := int32(load32(mem, uint64(uint32(v0))+15516))
+		t13 := int32(load32(mem, uint64(uint32(v0))+15524))
 		if t12 != t13 {
 			goto l0
 		}
@@ -3430,16 +3514,16 @@ func (m *Module) _valid_payload(v0, v1, v2 int32) int32 {
 			goto l0
 		}
 		v3 = int32(1)
-		t16 := int32(load32(mem, uint64(uint32(v0))+15504))
+		t16 := int32(load32(mem, uint64(uint32(v0))+15512))
 		if t16 != 0 {
 			goto l0
 		}
 		v3 = int32(0)
-		t17 := int32(load32(mem, uint64(uint32(v0))+15496))
+		t17 := int32(load32(mem, uint64(uint32(v0))+15504))
 		if v1 != t17 {
 			goto l0
 		}
-		t18 := int32(load32(mem, uint64(uint32(v0))+15500))
+		t18 := int32(load32(mem, uint64(uint32(v0))+15508))
 		var p19 int32
 		if v2 == t18 {
 			p19 = 1
@@ -3733,7 +3817,7 @@ l0:
 	mem[uint32(v6+int32(11422))] = byte(int32(uint32(v3) >> 16))
 	mem[uint32(v6+int32(11421))] = byte(int32(uint32(v3) >> 8))
 	mem[uint32(v6+int32(11420))] = byte(v3)
-	t9 := int32(load32(mem, uint32(v1*int32(35024)+int32(47600))))
+	t9 := int32(load32(mem, uint32(v1*int32(35032)+int32(47600))))
 	t10 := v6 + int32(11416)
 	v12 = t9
 	mem[uint32(t10)] = byte(v12)
@@ -3747,7 +3831,7 @@ func (m *Module) _emit_write(v0 int32) {
 	v1 = t0 - int32(304)
 	m.___stack_pointer = v1
 	v2 = int32(0)
-	v3 = v0 * int32(35024)
+	v3 = v0 * int32(35032)
 	mem := m.memory
 	t1 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
 	t2 := v3 + int32(56836)
@@ -3774,7 +3858,7 @@ func (m *Module) _emit_write(v0 int32) {
 			t4 := int32(load32(mem, uint64(uint32(v5))+14532))
 			t5 := v1
 			v6 = t4
-			t6 := int32(mem[uint32(v6+v5+int32(15139))])
+			t6 := int32(mem[uint32(v6+v5+int32(15143))])
 			mem[uint64(uint32(t5))+7] = byte(t6)
 			t7 := int32(load32(mem, uint64(uint32(v5))+14816))
 			t8 := v1
@@ -3889,7 +3973,7 @@ func (m *Module) _start_credit_write(v0 int32) {
 	var v9, v10 int64
 	mem := m.memory
 	{
-		v1 = v0 * int32(35024)
+		v1 = v0 * int32(35032)
 		t0 := int32(load32(mem, uint32(v1+int32(47616))))
 		if t0&int32(-2) == int32(12) {
 			return
@@ -3981,10 +4065,10 @@ l2:
 			}
 		}
 	l5:
-		store32(mem, uint64(uint32(v2))+35016, uint32(6))
+		store32(mem, uint64(uint32(v2))+35024, uint32(6))
 		store32(mem, uint64(uint32(v2))+16, uint32(12))
-		store64(mem, uint64(uint32(v2))+35008, uint64(0))
-		store32(mem, uint64(uint32(v2))+15512, uint32(0))
+		store64(mem, uint64(uint32(v2))+35016, uint64(0))
+		store32(mem, uint64(uint32(v2))+15520, uint32(0))
 		store32(mem, uint64(uint32(v2))+4, uint32(0))
 		t17 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
 		v1 = t17
@@ -4010,13 +4094,13 @@ l2:
 l6:
 	store64(mem, uint32(v7), uint64(0))
 	store64(mem, uint32(v4), uint64(0))
-	store32(mem, uint64(uint32(v2))+15136, uint32(v6))
-	store32(mem, uint64(uint32(v2))+15132, uint32(v5))
+	store32(mem, uint64(uint32(v2))+15140, uint32(v6))
+	store32(mem, uint64(uint32(v2))+15136, uint32(v5))
 	store64(mem, uint64(uint32(v2))+9248, uint64(0x300000000))
 	store32(mem, uint64(uint32(v2))+9244, uint32(20))
 	t20 := v2
 	v1 = v3 + int32(1)
-	store32(mem, uint64(uint32(t20))+15128, uint32(v1))
+	store32(mem, uint64(uint32(t20))+15132, uint32(v1))
 	store32(mem, uint64(uint32(v2))+9264, uint32(0x8000000))
 	mem[uint64(uint32(v2))+9263] = byte(v1)
 	mem[uint64(uint32(v2))+9262] = byte(i32(0))
@@ -4034,12 +4118,12 @@ l6:
 }
 func (m *Module) _abort_stream(v0, v1 int32) {
 	var v2 int32
-	v2 = v0 * int32(35024)
+	v2 = v0 * int32(35032)
 	mem := m.memory
-	store32(mem, uint32(v2+int32(82616)), uint32(v1))
+	store32(mem, uint32(v2+int32(82624)), uint32(v1))
 	store32(mem, uint32(v2+int32(47616)), uint32(12))
-	store64(mem, uint32(v2+int32(82608)), uint64(0))
-	store32(mem, uint32(v2+int32(63112)), uint32(0))
+	store64(mem, uint32(v2+int32(82616)), uint64(0))
+	store32(mem, uint32(v2+int32(63120)), uint32(0))
 	store32(mem, uint32(v2+int32(47604)), uint32(0))
 	t0 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
 	v1 = t0
@@ -4071,7 +4155,7 @@ func (m *Module) _release_send(v0, v1 int32) {
 	store16(mem, uint64(uint32(v2))+13, uint16(i32(0)))
 	mem[uint64(uint32(v2))+12] = byte(v1)
 	t1 := v2
-	v3 = v0 * int32(35024)
+	v3 = v0 * int32(35032)
 	v4 = v3 + int32(62136)
 	t2 := int32(load32(mem, uint32(v4)))
 	store32(mem, uint64(uint32(t1))+4, uint32(t2))
@@ -4109,7 +4193,7 @@ l0:
 		if v1 != int32(1) {
 			goto l1
 		}
-		t7 := int32(mem[uint64(uint32(v5))+15108])
+		t7 := int32(mem[uint64(uint32(v5))+15112])
 		if t7 == 0 {
 			goto l1
 		}
@@ -4150,21 +4234,42 @@ l0:
 		store64(mem, uint64(uint32(v5))+14840, uint64(0))
 		store64(mem, uint64(uint32(v5))+14832, uint64(0))
 		store64(mem, uint64(uint32(v5))+14824, uint64(0))
-		mem[uint64(uint32(v5))+15108] = byte(i32(0))
+		mem[uint64(uint32(v5))+15112] = byte(i32(0))
 		mem[uint64(uint32(v5))+14820] = byte(i32(0))
-		store32(mem, uint64(uint32(v5))+14812, uint32(0))
-		store64(mem, uint64(uint32(v5))+9248, uint64(0x400000000))
-		t17 := v5
-		t18 := v7
-		v3 = v8 << 2
-		v4 = int32(16380) - v3
-		p19 := v4
-		if uint32(v7) < uint32(v4) {
-			p19 = t18
+		store32(mem, uint64(uint32(v5))+9252, uint32(4))
+		t17 := int32(load32(mem, uint64(uint32(v5))+15108))
+		v3 = t17
+		store32(mem, uint64(uint32(v5))+15108, uint32(0))
+		store32(mem, uint64(uint32(v5))+14812, uint32(v3))
+		{
+			{
+				if v3 == 0 {
+					goto l4
+				}
+				v3 = v7 - v3
+				p18 := int32(0x4000)
+				if uint32(v3) < uint32(0x4000) {
+					p18 = v3
+				}
+				v3 = p18
+				v4 = int32(12)
+				goto l5
+			}
+		l4:
+			t19 := v7
+			v4 = v8 << 2
+			v3 = int32(16380) - v4
+			p20 := v3
+			if uint32(v7) < uint32(v3) {
+				p20 = t19
+			}
+			v3 = p20
+			v4 = v4 + int32(16)
 		}
-		v4 = p19
-		store32(mem, uint64(uint32(t17))+14816, uint32(v4))
-		store32(mem, uint64(uint32(v5))+9244, uint32(v3+v4+int32(16)))
+	l5:
+		store32(mem, uint64(uint32(v5))+9248, uint32(0))
+		store32(mem, uint64(uint32(v5))+14816, uint32(v3))
+		store32(mem, uint64(uint32(v5))+9244, uint32(v4+v3))
 		m._emit_write(v0)
 	}
 l1:
@@ -4175,7 +4280,7 @@ func (m *Module) _emit_read(v0, v1, v2 int32) {
 	t0 := m.___stack_pointer
 	v3 = t0 - int32(16)
 	m.___stack_pointer = v3
-	v4 = v1 * int32(35024)
+	v4 = v1 * int32(35032)
 	mem := m.memory
 	store32(mem, uint32(v4+int32(47608)), uint32(v2))
 	t1 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
@@ -4193,7 +4298,7 @@ func (m *Module) _maybe_ready(v0 int32) {
 	m.___stack_pointer = v1
 	mem := m.memory
 	{
-		v2 = v0 * int32(35024)
+		v2 = v0 * int32(35032)
 		t1 := int32(load32(mem, uint32(v2+int32(47616))))
 		if t1 != int32(4) {
 			goto l0
@@ -4205,9 +4310,9 @@ func (m *Module) _maybe_ready(v0 int32) {
 		}
 		v4 = v3 + int32(11968)
 		v5 = v3 + int32(11456)
-		v6 = v3 + int32(15140)
+		v6 = v3 + int32(15144)
 		v7 = v3 + int32(20)
-		v8 = v0*int32(35024) + int32(47633)
+		v8 = v0*int32(35032) + int32(47633)
 		v9 = int32(0)
 		v10 = int32(38317)
 	l6:
@@ -4268,7 +4373,7 @@ func (m *Module) _maybe_ready(v0 int32) {
 		if v9 != int32(64) {
 			goto l6
 		}
-		store64(mem, uint64(uint32(v3))+35008, uint64(0))
+		store64(mem, uint64(uint32(v3))+35016, uint64(0))
 		store32(mem, uint64(uint32(v3))+16, uint32(5))
 		t11 := int32(load32(mem, uint64(uint32(i32(0)))+47592))
 		v2 = t11
@@ -4306,20 +4411,20 @@ func (m *Module) _start_payload(v0, v1 int32) {
 	t0 := m.___stack_pointer
 	v2 = t0 - int32(32)
 	m.___stack_pointer = v2
-	v3 = v0 * int32(35024)
+	v3 = v0 * int32(35032)
 	mem := m.memory
-	store32(mem, uint32(v3+int32(63104)), uint32(v1))
-	t1 := int32(load32(mem, uint32(v3+int32(63084))))
-	t2 := v3 + int32(63116)
+	store32(mem, uint32(v3+int32(63112)), uint32(v1))
+	t1 := int32(load32(mem, uint32(v3+int32(63092))))
+	t2 := v3 + int32(63124)
 	v4 = t1
 	store32(mem, uint32(t2), uint32(v4))
-	t3 := int32(load32(mem, uint32(v3+int32(62812))))
-	store32(mem, uint32(v3+int32(63108)), uint32(int32(uint32(t3)>>1)&int32(1)))
-	t4 := int32(load32(mem, uint32(v3+int32(62804))))
+	t3 := int32(load32(mem, uint32(v3+int32(62816))))
+	store32(mem, uint32(v3+int32(63116)), uint32(int32(uint32(t3)>>1)&int32(1)))
+	t4 := int32(load32(mem, uint32(v3+int32(62808))))
 	v5 = t4
 	t5 := v5 * int32(304)
 	v6 = v3 + int32(47600)
-	v7 = t5 + v6 + int32(15232)
+	v7 = t5 + v6 + int32(15240)
 	{
 		{
 			if v1 != 0 {
@@ -4328,32 +4433,32 @@ func (m *Module) _start_payload(v0, v1 int32) {
 			t6 := int32(load32(mem, uint64(uint32(v7))+4))
 			t7 := v6
 			v3 = t6
-			store32(mem, uint64(uint32(t7))+15488, uint32(v3))
+			store32(mem, uint64(uint32(t7))+15496, uint32(v3))
 			t8 := int32(load32(mem, uint32(v7)))
 			t9 := v6
 			v1 = t8
-			store32(mem, uint64(uint32(t9))+15492, uint32(v1))
+			store32(mem, uint64(uint32(t9))+15500, uint32(v1))
 			t10 := int32(load32(mem, uint64(uint32(v7))+268))
 			t11 := v6
 			v8 = t10
-			store32(mem, uint64(uint32(t11))+15496, uint32(v8))
+			store32(mem, uint64(uint32(t11))+15504, uint32(v8))
 			t12 := int32(load32(mem, uint64(uint32(v7))+272))
 			t13 := v6
 			v7 = t12
-			store32(mem, uint64(uint32(t13))+15500, uint32(v7))
+			store32(mem, uint64(uint32(t13))+15508, uint32(v7))
 			goto l1
 		}
 	l0:
 		v4 = int32(0)
-		store32(mem, uint64(uint32(v6))+15488, uint32(0))
-		store64(mem, uint64(uint32(v6))+15496, uint64(0xffffffff))
+		store32(mem, uint64(uint32(v6))+15496, uint32(0))
+		store64(mem, uint64(uint32(v6))+15504, uint64(0xffffffff))
 		mem[uint64(uint32(v7))+296] = byte(i32(1))
 		store32(mem, uint64(uint32(v7))+4, uint32(0))
 		t14 := int32(load32(mem, uint32(v7)))
 		t15 := v6
 		v8 = t14
-		store32(mem, uint64(uint32(t15))+15492, uint32(v8))
-		t16 := int32(load32(mem, uint64(uint32(v6))+15224))
+		store32(mem, uint64(uint32(t15))+15500, uint32(v8))
+		t16 := int32(load32(mem, uint64(uint32(v6))+15232))
 		t17 := v7
 		v3 = t16
 		store32(mem, uint64(uint32(t17))+8, uint32(v3))
@@ -4362,47 +4467,47 @@ func (m *Module) _start_payload(v0, v1 int32) {
 				goto l2
 			}
 			v1 = v5 * int32(304)
-			v3 = v6 + int32(15228)
+			v3 = v6 + int32(15236)
 		l3:
 			{
 				t18 := int32(load32(mem, uint32(v3)))
 				store32(mem, uint32(v3+v1+int32(16)), uint32(t18))
 				v3 = v3 + int32(4)
 				v4 = v4 + int32(1)
-				t19 := int32(load32(mem, uint64(uint32(v6))+15224))
+				t19 := int32(load32(mem, uint64(uint32(v6))+15232))
 				if uint32(v4) < uint32(t19) {
 					goto l3
 				}
 			}
-			t20 := int32(load32(mem, uint64(uint32(v6))+15204))
+			t20 := int32(load32(mem, uint64(uint32(v6))+15208))
 			v5 = t20
 		}
 	l2:
-		t21 := int64(load64(mem, uint64(uint32(v6))+15528))
-		store64(mem, uint64(uint32(v6))+15528, uint64(t21+int64(uint32(v8))))
+		t21 := int64(load64(mem, uint64(uint32(v6))+15536))
+		store64(mem, uint64(uint32(v6))+15536, uint64(t21+int64(uint32(v8))))
 		t22 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
 		v3 = t22 + int32(1)
 		store32(mem, uint64(uint32(i32(0)))+47576, uint32(v3))
 		store32(mem, uint64(uint32(v7))+280, uint32(v3))
 		t23 := int64(load64(mem, uint64(uint32(i32(0)))+38288))
-		t24 := int64(load64(mem, uint64(uint32(v6))+15216))
+		t24 := int64(load64(mem, uint64(uint32(v6))+15224))
 		t25 := v7
 		v9 = t23 + t24
 		store64(mem, uint64(uint32(t25))+288, uint64(v9))
 		store64(mem, uint32(v2), uint64(v9))
 		m._emit(int32(15), v0, v3, v5, v2, int32(8))
 		mem = m.memory
-		t26 := int32(load32(mem, uint64(uint32(v6))+15204))
+		t26 := int32(load32(mem, uint64(uint32(v6))+15208))
 		v5 = t26
-		t27 := int32(load32(mem, uint64(uint32(v6))+15516))
+		t27 := int32(load32(mem, uint64(uint32(v6))+15524))
 		v4 = t27
-		t28 := int32(load32(mem, uint64(uint32(v6))+15488))
+		t28 := int32(load32(mem, uint64(uint32(v6))+15496))
 		v3 = t28
-		t29 := int32(load32(mem, uint64(uint32(v6))+15500))
+		t29 := int32(load32(mem, uint64(uint32(v6))+15508))
 		v7 = t29
-		t30 := int32(load32(mem, uint64(uint32(v6))+15496))
+		t30 := int32(load32(mem, uint64(uint32(v6))+15504))
 		v8 = t30
-		t31 := int32(load32(mem, uint64(uint32(v6))+15492))
+		t31 := int32(load32(mem, uint64(uint32(v6))+15500))
 		v1 = t31
 	}
 l1:
@@ -4431,7 +4536,7 @@ l1:
 	t32 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
 	v3 = t32 + int32(1)
 	store32(mem, uint64(uint32(i32(0)))+47576, uint32(v3))
-	store32(mem, uint64(uint32(v6))+15512, uint32(v3))
+	store32(mem, uint64(uint32(v6))+15520, uint32(v3))
 	m._emit(int32(9), v0, v3, v5, v2, int32(20))
 	m.___stack_pointer = v2 + int32(32)
 }
@@ -4448,7 +4553,7 @@ func (m *Module) _data_header(v0, v1 int32) int32 {
 	t2 := int32(load32(mem, uint64(uint32(v1))+4))
 	v3 = t2
 	v5 = v3<<24 | v3&int32(0xff00)<<8 | (int32(uint32(v3)>>8)&int32(0xff00) | int32(uint32(v3)>>24))
-	v6 = v0*int32(35024) + int32(47600)
+	v6 = v0*int32(35032) + int32(47600)
 	{
 		{
 			t3 := int32(mem[uint64(uint32(v1))+1])
@@ -4469,7 +4574,7 @@ func (m *Module) _data_header(v0, v1 int32) int32 {
 			{
 				t9 := v5
 				v9 = v6 + v1
-				t10 := int32(mem[uint32(v9+int32(15140))])
+				t10 := int32(mem[uint32(v9+int32(15144))])
 				if t9 != t10 {
 					goto l1
 				}
@@ -4480,7 +4585,7 @@ func (m *Module) _data_header(v0, v1 int32) int32 {
 			}
 		l1:
 			{
-				t12 := int32(mem[uint32(v9+int32(15141))])
+				t12 := int32(mem[uint32(v9+int32(15145))])
 				if v5 != t12 {
 					goto l3
 				}
@@ -4507,10 +4612,10 @@ func (m *Module) _data_header(v0, v1 int32) int32 {
 			if uint32(v5+int32(-65)) < uint32(i32(-64)) {
 				goto l6
 			}
-			store32(mem, uint64(uint32(v6))+15208, uint32(8))
+			store32(mem, uint64(uint32(v6))+15212, uint32(8))
 			store32(mem, uint64(uint32(v6))+16, uint32(10))
 			v3 = int32(1)
-			store32(mem, uint64(uint32(v6))+15204, uint32(v1+int32(1)))
+			store32(mem, uint64(uint32(v6))+15208, uint32(v1+int32(1)))
 			t14 := int32(load32(mem, uint64(uint32(i32(0)))+47576))
 			v1 = t14 + int32(1)
 			store32(mem, uint64(uint32(i32(0)))+47576, uint32(v1))
@@ -4531,7 +4636,7 @@ func (m *Module) _data_header(v0, v1 int32) int32 {
 		}
 		t15 := v6
 		v9 = v5 + int32(-1)
-		t16 := int32(mem[uint64(uint32(t15+v9))+15140])
+		t16 := int32(mem[uint64(uint32(t15+v9))+15144])
 		if t16 == 0 {
 			goto l6
 		}
@@ -4543,7 +4648,7 @@ func (m *Module) _data_header(v0, v1 int32) int32 {
 			goto l6
 		}
 		v10 = v8 & int32(3)
-		v9 = v6 + v9*int32(304) + int32(15536)
+		v9 = v6 + v9*int32(304) + int32(15544)
 		{
 			if v8&int32(1) == 0 {
 				goto l7
@@ -4558,41 +4663,41 @@ func (m *Module) _data_header(v0, v1 int32) int32 {
 					if t30 != 0 {
 						goto l6
 					}
-					store32(mem, uint64(uint32(v6))+15212, uint32(v10))
-					store32(mem, uint64(uint32(v6))+15208, uint32(v4))
-					store32(mem, uint64(uint32(v6))+15204, uint32(v5))
+					store32(mem, uint64(uint32(v6))+15216, uint32(v10))
+					store32(mem, uint64(uint32(v6))+15212, uint32(v4))
+					store32(mem, uint64(uint32(v6))+15208, uint32(v5))
 					store32(mem, uint64(uint32(v6))+16, uint32(6))
 					t31 := int64(load64(mem, uint64(uint32(i32(0)))+47584))
-					store64(mem, uint64(uint32(v6))+15216, uint64(t31))
+					store64(mem, uint64(uint32(v6))+15224, uint64(t31))
 					m._emit_read(int32(8), v0, int32(4))
 					mem = m.memory
 					goto l9
 				}
-				mem[uint64(uint32(v6))+34992] = byte(v7)
+				mem[uint64(uint32(v6))+35000] = byte(v7)
 				t19 := int32(mem[uint64(uint32(v1))+1])
-				mem[uint64(uint32(v6))+34993] = byte(t19)
+				mem[uint64(uint32(v6))+35001] = byte(t19)
 				t20 := int32(mem[uint64(uint32(v1))+2])
-				mem[uint64(uint32(v6))+34994] = byte(t20)
+				mem[uint64(uint32(v6))+35002] = byte(t20)
 				t21 := int32(mem[uint64(uint32(v1))+3])
-				mem[uint64(uint32(v6))+34995] = byte(t21)
+				mem[uint64(uint32(v6))+35003] = byte(t21)
 				t22 := int32(mem[uint64(uint32(v1))+4])
-				mem[uint64(uint32(v6))+34996] = byte(t22)
+				mem[uint64(uint32(v6))+35004] = byte(t22)
 				t23 := int32(mem[uint64(uint32(v1))+5])
-				mem[uint64(uint32(v6))+34997] = byte(t23)
+				mem[uint64(uint32(v6))+35005] = byte(t23)
 				t24 := int32(mem[uint64(uint32(v1))+6])
-				mem[uint64(uint32(v6))+34998] = byte(t24)
+				mem[uint64(uint32(v6))+35006] = byte(t24)
 				t25 := int32(mem[uint64(uint32(v1))+7])
-				mem[uint64(uint32(v6))+34999] = byte(t25)
+				mem[uint64(uint32(v6))+35007] = byte(t25)
 				t26 := int32(mem[uint64(uint32(v1))+8])
-				mem[uint64(uint32(v6))+35000] = byte(t26)
+				mem[uint64(uint32(v6))+35008] = byte(t26)
 				t27 := int32(mem[uint64(uint32(v1))+9])
-				mem[uint64(uint32(v6))+35001] = byte(t27)
+				mem[uint64(uint32(v6))+35009] = byte(t27)
 				t28 := int32(mem[uint64(uint32(v1))+10])
-				mem[uint64(uint32(v6))+35002] = byte(t28)
+				mem[uint64(uint32(v6))+35010] = byte(t28)
 				t29 := int32(mem[uint64(uint32(v1))+11])
 				v1 = t29
 				store32(mem, uint64(uint32(v6))+16, uint32(9))
-				mem[uint64(uint32(v6))+35003] = byte(v1)
+				mem[uint64(uint32(v6))+35011] = byte(v1)
 				goto l9
 			}
 		l7:
@@ -4600,15 +4705,15 @@ func (m *Module) _data_header(v0, v1 int32) int32 {
 			if t32 == 0 {
 				goto l6
 			}
-			store32(mem, uint64(uint32(v6))+15212, uint32(v10))
-			store32(mem, uint64(uint32(v6))+15208, uint32(v4))
-			store32(mem, uint64(uint32(v6))+15204, uint32(v5))
-			store32(mem, uint64(uint32(v6))+15484, uint32(v4))
+			store32(mem, uint64(uint32(v6))+15216, uint32(v10))
+			store32(mem, uint64(uint32(v6))+15212, uint32(v4))
+			store32(mem, uint64(uint32(v6))+15208, uint32(v5))
+			store32(mem, uint64(uint32(v6))+15492, uint32(v4))
 			v3 = int32(0)
 			t33 := int64(load64(mem, uint64(uint32(i32(0)))+47584))
-			store64(mem, uint64(uint32(v6))+15216, uint64(t33))
+			store64(mem, uint64(uint32(v6))+15224, uint64(t33))
 			t34 := int32(load32(mem, uint64(uint32(v9))+8))
-			store32(mem, uint64(uint32(v6))+15224, uint32(t34))
+			store32(mem, uint64(uint32(v6))+15232, uint32(t34))
 			t35 := int64(load32(mem, uint64(uint32(v9))+4))
 			v11 = t35 + int64(uint32(v4))
 			t36 := int64(load32(mem, uint32(v9)))

@@ -320,8 +320,8 @@ class Peer {
           if (this.#dead) this.#settle();
           else this.#step({ kind: abi.EVENT_TRANSPORT_CLOSED, meta: u32(this.#closing.reason) });
         } else if (this.#events.length) this.#step(this.#events.shift());
+        else if (this.#admit()) continue; // before writes: a small message must not wait for a large one
         else if (this.#writes.length) await this.#write(this.#writes.shift());
-        else if (this.#admit()) continue;
         else if (this.#inbox.length) this.#inbox.shift()();
         else {
           this.#startRead();
@@ -497,12 +497,17 @@ class Peer {
     for (let i = 0; i < this.#sends.length; i += 1) {
       const index = (this.#turn + i) % this.#sends.length;
       const queue = this.#sends[index];
-      if (!queue.length || !this.#submit(queue[0])) continue;
+      // The core alternates two messages, which only helps if they are on different channels.
+      if (!queue.length || this.#sending(index + 1) || !this.#submit(queue[0])) continue;
       this.#waitingBytes -= queue.shift().payload.length;
       this.#turn = index + 1;
       return true;
     }
     return false;
+  }
+
+  #sending(channel) {
+    return [...this.#inflight.values()].some((request) => request.channel === channel);
   }
 
   // submit returns false when the core has no room for the message yet.

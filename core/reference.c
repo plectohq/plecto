@@ -44,6 +44,7 @@ struct outbound_message {
     uint32_t payload_bytes;
     uint32_t part_count;
     uint32_t part_lengths[MAX_PARTS];
+    uint32_t frame_payload_offset;
     uint8_t active;
 };
 
@@ -807,12 +808,41 @@ static void promote_queued_send(uint32_t slot) {
     queued->buffer_offset = 0;
     queued->payload_bytes = 0;
     queued->part_count = 0;
-    conn->send_frame_payload_offset = 0;
+    conn->send_frame_payload_offset = queued->frame_payload_offset;
+    queued->frame_payload_offset = 0;
     conn->send_frame_payload_bytes = 0;
     conn->send_started = 0;
     conn->write_phase = WRITE_DATA;
     prepare_data_frame(conn);
     emit_write(slot);
+}
+
+static void swap_u32(uint32_t *a, uint32_t *b) {
+    uint32_t value = *a;
+    *a = *b;
+    *b = value;
+}
+
+/*
+ * Between two DATA frames, trades the active message for a waiting one on another channel, so the two take
+ * turns. Two messages of one channel never alternate: the wire allows one message in progress per channel.
+ */
+static void alternate_send(struct connection *conn) {
+    struct outbound_message *queued = &conn->queued_send;
+    if (!queued->active || queued->channel == conn->send_channel) {
+        return;
+    }
+    swap_u32(&conn->send_operation, &queued->operation);
+    swap_u32(&conn->send_channel, &queued->channel);
+    swap_u32(&conn->send_buffer_slot, &queued->buffer_slot);
+    swap_u32(&conn->send_buffer_generation, &queued->buffer_generation);
+    swap_u32(&conn->send_buffer_offset, &queued->buffer_offset);
+    swap_u32(&conn->send_payload_bytes, &queued->payload_bytes);
+    swap_u32(&conn->send_part_count, &queued->part_count);
+    swap_u32(&conn->send_frame_payload_offset, &queued->frame_payload_offset);
+    for (uint32_t i = 0; i < MAX_PARTS; i++) {
+        swap_u32(&conn->send_part_lengths[i], &queued->part_lengths[i]);
+    }
 }
 
 static void release_queued_send(uint32_t slot, uint32_t result) {
@@ -835,6 +865,7 @@ static void release_queued_send(uint32_t slot, uint32_t result) {
     queued->buffer_generation = 0;
     queued->buffer_offset = 0;
     queued->payload_bytes = 0;
+    queued->frame_payload_offset = 0;
     for (uint32_t i = 0; i < queued->part_count; i++) {
         queued->part_lengths[i] = 0;
     }
@@ -936,6 +967,7 @@ static void submit_send(uint32_t slot, const uint8_t *event) {
     if (conn->send_operation != 0) {
         struct outbound_message *queued = &conn->queued_send;
         queued->active = 1;
+        queued->frame_payload_offset = 0;
         queued->operation = operation;
         queued->channel = channel;
         queued->buffer_slot = buffer_slot;
@@ -1013,6 +1045,7 @@ static void complete_write(uint32_t slot, const uint8_t *payload) {
         if (conn->send_frame_payload_offset + conn->send_frame_payload_bytes < conn->send_payload_bytes) {
             conn->send_frame_payload_offset += conn->send_frame_payload_bytes;
             conn->send_started = 0;
+            alternate_send(conn);
             prepare_data_frame(conn);
             emit_write(slot);
             return;
@@ -1623,6 +1656,7 @@ static void attach(uint32_t slot, uint32_t generation) {
     conn->queued_send.buffer_generation = 0;
     conn->queued_send.buffer_offset = 0;
     conn->queued_send.payload_bytes = 0;
+    conn->queued_send.frame_payload_offset = 0;
     for (uint32_t i = 0; i < MAX_PARTS; i++) {
         conn->queued_send.part_lengths[i] = 0;
     }

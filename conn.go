@@ -140,6 +140,7 @@ func NewConn(ctx context.Context, nc net.Conn, cfg Config) (*Conn, error) {
 	}
 	go c.run()
 	go c.readLoop()
+	go c.writeLoop()
 	select {
 	case <-c.ready:
 		return c, nil
@@ -161,6 +162,7 @@ type Channel struct {
 	deliveries chan *Delivery
 	parked     []*sendReq // owner goroutine only: sends waiting for credit or queue room
 	tried      bool       // owner goroutine only: the head was refused during this pump
+	spent      credit     // owner goroutine only: receive window in use, as the core counts it
 }
 
 // Channel returns the channel with the given name, or nil if the Conn did not declare it.
@@ -224,7 +226,7 @@ func (ch *Channel) Send(ctx context.Context, parts ...[]byte) error {
 	src := &payloadSrc{parts: parts, total: total}
 	defer src.release()
 	req := newSendReq(ctx, src.get(), int(ch.id-1))
-	// The owner can be blocked in a Write, so neither the post nor the wait may ignore ctx.
+	// The owner may not answer at once, so neither the post nor the wait may ignore ctx.
 	select {
 	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
 	case <-c.done:
@@ -288,9 +290,9 @@ func (s SendStatus) String() string {
 
 // TrySend makes one nonblocking admission attempt and never waits for peer credit, queue room,
 // send budget or the network. It hands the message to the connection's owner goroutine only if
-// that goroutine is ready to take it at this instant; if it is busy or blocked writing to the
-// peer, TrySend returns SendWouldBlock at once, so a busy but healthy connection can also
-// answer SendWouldBlock and the caller should retry. Once the owner has the message it decides
+// that goroutine is ready to take it at this instant; if it is busy, TrySend returns
+// SendWouldBlock at once, so a busy but healthy connection can also answer SendWouldBlock and
+// the caller should retry. Once the owner has the message it decides
 // before doing any I/O, and the status is that decision: SendAccepted is returned only after the
 // connection took ownership of its copy, and any other status means nothing was queued and
 // nothing will be sent later. ctx is checked before the handoff only; canceling it afterwards
@@ -341,7 +343,7 @@ func (ch *Channel) trySend(ctx context.Context, src *payloadSrc) (SendStatus, er
 	}
 	select {
 	case c.cmds <- command{kind: cmdSend, send: req, ch: ch}:
-	default: // the owner is busy or blocked in a write, or it has just exited: refuse, give the copy back
+	default: // the owner is busy, or it has just exited: refuse, give the copy back
 		c.uncharge(req)
 		c.signal()              // when the owner is next free it tells waiters on readiness, so a retry is not missed
 		return c.refusal(), nil // the connection may have ended since the check above
@@ -417,7 +419,7 @@ func (ch *Channel) Receive(ctx context.Context) (*Delivery, error) {
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		c.local.Store(true)
-		_ = c.nc.Close() // also unblocks an owner stuck in Write
+		_ = c.nc.Close() // also unblocks a pending read or write
 		c.post(command{kind: cmdClose})
 	})
 	<-c.done

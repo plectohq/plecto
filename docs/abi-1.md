@@ -84,10 +84,13 @@ After readiness, releasing a delivery also queues one CREDIT delta on the receiv
 delta returns the exact payload bytes and one slot, including a zero-byte message. The core serializes CREDIT
 frames through the same single ordered writer used for negotiation and resumes partial writes by suffix.
 Unreturned bytes and slots stay within the local channel windows. A credit returns to the receive budget only
-after the complete CREDIT frame write is reported. The host may keep the one requested 12-byte header read
-active during CREDIT output, but must hold that completion until every queued CREDIT frame finishes. It submits
-the final write completion before the held header, or discards the header after settled write failure or close.
-This ordering prevents a peer from using CREDIT before the core accounts for it.
+after the complete CREDIT frame write is reported. A peer can spend that credit as soon as it has read the frame,
+which may be before the host learns that its write finished. The host may keep reading during CREDIT output, but it
+must hold the part-length completion of a FIRST frame that exceeds the channel's receive window until the CREDIT
+write for that channel completes. It submits the write completion before the held one, or discards the held one
+after settled write failure or close. Other completions need no hold. A host that holds all of them can deadlock
+with a peer that does the same, because neither end then reads what the other is writing. A host that reads only
+between writes also meets the ordering rule, but it can deadlock in the same way.
 
 The reference core has a single-recipient outbound send gate with one active message and one waiting message per
 connection. `submit_send` names one local channel, one generation-checked packed buffer and an ordered list of

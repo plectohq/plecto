@@ -138,6 +138,136 @@ func TestPeerCloseGivesEOF(t *testing.T) {
 	noErr(t, a.Close())
 }
 
+// net.Pipe has no buffer: a Write returns only once the far side reads it. Both ends write at the
+// same time, during negotiation and again while each sends to the other, so each must keep reading
+// while its own write is waiting.
+func TestConnsOverUnbufferedPipe(t *testing.T) {
+	before := runtime.NumGoroutine()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	nc1, nc2 := net.Pipe()
+	ends := make([]*plecto.Conn, 2)
+	errs := make(chan error, 2)
+	for i, nc := range []net.Conn{nc1, nc2} {
+		go func() {
+			var err error
+			ends[i], err = plecto.NewConn(ctx, nc, plecto.Config{Channel: "c"})
+			errs <- err
+		}()
+	}
+	for range ends {
+		noErr(t, <-errs)
+	}
+
+	msg := bytes.Repeat([]byte{7}, 100<<10) // several frames
+	for _, c := range ends {
+		go func() { errs <- c.Send(ctx, msg) }()
+		go func() {
+			d, err := c.Receive(ctx)
+			if err == nil {
+				if !bytes.Equal(d.Parts()[0], msg) {
+					err = errors.New("payload differs")
+				}
+				d.Release()
+			}
+			errs <- err
+		}()
+	}
+	for range 4 {
+		noErr(t, <-errs)
+	}
+
+	for _, c := range ends {
+		noErr(t, c.Close())
+	}
+	for deadline := time.Now().Add(2 * time.Second); runtime.NumGoroutine() > before; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines grew from %d to %d", before, runtime.NumGoroutine())
+		}
+	}
+}
+
+// creditGate holds back the return of the first CREDIT Write after the peer has read all of it.
+type creditGate struct {
+	net.Conn
+	once    sync.Once
+	peerHas chan struct{} // closed when the peer has read the CREDIT
+	proceed chan struct{} // the Write returns once this is closed
+}
+
+func (g *creditGate) Write(p []byte) (int, error) {
+	n, err := g.Conn.Write(p)
+	if err == nil && len(p) > 2 && p[2] == 5 {
+		g.once.Do(func() {
+			close(g.peerHas)
+			<-g.proceed
+		})
+	}
+	return n, err
+}
+
+// A peer may spend a CREDIT as soon as it has read it, which can be before the local Write returns.
+// A message that needs that credit waits for the Write. One that fits without it does not wait.
+func TestDataBeforeCreditWriteReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		bytes, messages uint32
+		waits           bool
+	}{
+		{"needs the returned slot", 100, 1, true},
+		{"needs the returned bytes", 10, 4, true},
+		{"fits without the credit", 100, 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(testCtx(t), 5*time.Second)
+			defer cancel()
+			rawA, rawB := net.Pipe()
+			gate := &creditGate{Conn: rawB, peerHas: make(chan struct{}), proceed: make(chan struct{})}
+			proceed := sync.OnceFunc(func() { close(gate.proceed) })
+			cfg := plecto.Config{Channel: "c", WindowBytes: tc.bytes, WindowMessages: tc.messages}
+			var a *plecto.Conn
+			errs := make(chan error, 1)
+			go func() {
+				var err error
+				a, err = plecto.NewConn(ctx, rawA, cfg)
+				errs <- err
+			}()
+			b, err := plecto.NewConn(ctx, gate, cfg)
+			noErr(t, <-errs)
+			noErr(t, err)
+			defer func() { _ = a.Close() }()
+			defer func() { _ = b.Close() }()
+			defer proceed() // before the Closes, which wait for the Write
+
+			noErr(t, a.Send(ctx, []byte("first!")))
+			d, err := b.Receive(ctx)
+			noErr(t, err)
+			d.Release()
+			select {
+			case <-gate.peerHas:
+			case <-ctx.Done():
+				t.Fatal("the peer never read the CREDIT")
+			}
+			go func() { errs <- a.Send(ctx, []byte("second")) }()
+			if tc.waits {
+				short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+				_, err = b.Receive(short)
+				stop()
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("receive while the CREDIT write is outstanding: %v", err)
+				}
+				proceed()
+			}
+			d, err = b.Receive(ctx)
+			noErr(t, err)
+			if got := string(d.Parts()[0]); got != "second" {
+				t.Fatalf("got %q", got)
+			}
+			noErr(t, <-errs)
+		})
+	}
+}
+
 func TestInvalidConfigClosesConn(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c2.Close()
@@ -1034,4 +1164,52 @@ func TestTrySendStatusAcrossClose(t *testing.T) {
 		}
 		wg.Wait()
 	}
+}
+
+// closeGate holds back the return of the DATA Write until its Conn closes the stream.
+type closeGate struct {
+	net.Conn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (g *closeGate) Write(p []byte) (int, error) {
+	n, err := g.Conn.Write(p)
+	if err == nil && len(p) > 2 && p[2] == 4 {
+		<-g.closed
+	}
+	return n, err
+}
+
+func (g *closeGate) Close() error {
+	g.once.Do(func() { close(g.closed) })
+	return g.Conn.Close()
+}
+
+// A peer may read a whole message and close before the local Write returns. The Send succeeded.
+func TestCompletedSendSurvivesPeerClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(testCtx(t), 5*time.Second)
+	defer cancel()
+	rawA, rawB := net.Pipe()
+	gate := &closeGate{Conn: rawA, closed: make(chan struct{})}
+	cfg := plecto.Config{Channel: "c"}
+	var a *plecto.Conn
+	errs := make(chan error, 1)
+	go func() {
+		var err error
+		a, err = plecto.NewConn(ctx, gate, cfg)
+		errs <- err
+	}()
+	b, err := plecto.NewConn(ctx, rawB, cfg)
+	noErr(t, <-errs)
+	noErr(t, err)
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
+
+	go func() { errs <- a.Send(ctx, []byte("complete")) }()
+	d, err := b.Receive(ctx)
+	noErr(t, err)
+	wantBytes(t, []byte("complete"), d.Parts()[0])
+	noErr(t, b.Close()) // the sender reads EOF and closes, which lets the Write return
+	noErr(t, <-errs)
 }

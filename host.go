@@ -34,6 +34,9 @@ const (
 	reasonMsgLimit  = 4
 	reasonFrame     = 5
 	reasonCredit    = 6
+
+	wireData   = 4 // frame types, in the third header byte
+	wireCredit = 5
 )
 
 type cmdKind int
@@ -285,6 +288,9 @@ type ioResult struct {
 	err error
 }
 
+// credit is an amount of a channel's receive window.
+type credit struct{ bytes, messages uint64 }
+
 // owner holds the state that only the owner goroutine may touch.
 type owner struct {
 	core      *coregen.Module
@@ -301,6 +307,11 @@ type owner struct {
 	writeOp   uint32 // operation of the frame the writer holds
 	frames    chan []byte
 	writeDone chan ioResult
+	returnTo  *Channel // channel of the CREDIT frame the writer holds, nil for any other frame
+	returning credit   // what that frame returns
+	first     *Channel // channel of the FIRST frame whose metadata is being read, else nil
+	prefixed  bool     // that frame's prefix has been read, so its part lengths come next
+	held      *event   // part lengths that need the credit in returning; see onMetadata
 	buffers   map[uint64][]byte
 	owners    map[uint64]*sendReq // outbound copies, by buffer handle, whose bytes are charged to the budget
 	slotUsed  [abi.MaxConnections]bool
@@ -472,7 +483,7 @@ func (c *Conn) onRead(r ioResult) {
 		return
 	}
 	if !payload {
-		c.events = append(c.events, event{kind: abi.EventMetadataRead, op: cr.act.op, meta: cr.buf})
+		c.onMetadata(cr)
 		return
 	}
 	meta := make([]byte, abi.EventPayloadCompleteSize)
@@ -483,6 +494,52 @@ func (c *Conn) onRead(r ioResult) {
 	le.PutUint32(meta[abi.EventPayloadCompleteBufferOffset:], cr.offset)
 	le.PutUint32(meta[abi.EventPayloadCompleteWrittenBytes:], uint32(len(cr.buf)))
 	c.events = append(c.events, event{kind: abi.EventPayloadComplete, op: cr.act.op, meta: meta})
+}
+
+// onMetadata passes a metadata read to the core. The core takes returned credit off the window only
+// when the CREDIT write completes, but the peer can spend it once it has read the frame, which may be
+// earlier. A message that fits only with that credit is therefore held until the write completes. Its
+// sender must have read the whole CREDIT, so the write does not depend on more reads here. Nothing else
+// is held: with both ends writing, holding any other frame could leave each waiting for the other to read.
+func (c *Conn) onMetadata(cr *readState) {
+	ev := event{kind: abi.EventMetadataRead, op: cr.act.op, meta: cr.buf}
+	ch := c.first
+	switch {
+	case cr.act.kind == abi.ActionReadHeader:
+		c.first, c.prefixed = nil, false
+		id := binary.BigEndian.Uint32(cr.buf[4:])
+		if cr.buf[2] == wireData && cr.buf[3]&1 != 0 && id >= 1 && uint64(id) <= uint64(len(c.chans)) {
+			c.first = c.chans[id-1]
+		}
+	case ch != nil && !c.prefixed:
+		c.prefixed = true
+	case ch != nil:
+		c.first = nil
+		ch.spent.messages++
+		for i := 0; i < len(cr.buf); i += 4 {
+			ch.spent.bytes += uint64(binary.BigEndian.Uint32(cr.buf[i:]))
+		}
+		over := ch.spent.bytes > uint64(ch.cfg.WindowBytes) || ch.spent.messages > uint64(ch.cfg.WindowMessages)
+		if over && c.returnTo == ch {
+			c.held = &ev
+			return
+		}
+	}
+	c.events = append(c.events, ev)
+}
+
+// creditWritten follows the core in taking returned credit off the window, and frees a held message.
+func (c *Conn) creditWritten() {
+	if c.returnTo == nil || c.closing {
+		return
+	}
+	c.returnTo.spent.bytes -= c.returning.bytes
+	c.returnTo.spent.messages -= c.returning.messages
+	c.returnTo = nil
+	if c.held != nil {
+		c.events = append(c.events, *c.held)
+		c.held = nil
+	}
 }
 
 // readCloseReason maps a failed read to a transport_closed reason. EOF with no bytes at a
@@ -758,6 +815,11 @@ func (c *Conn) startWrite(a action) {
 	if c.closing || len(frame) == 0 {
 		return
 	}
+	if frame[2] == wireCredit {
+		be := binary.BigEndian
+		c.returnTo = c.chans[be.Uint32(frame[4:])-1]
+		c.returning = credit{bytes: uint64(be.Uint32(frame[12:])), messages: uint64(be.Uint32(frame[16:]))}
+	}
 	c.writeOp, c.writeBusy = a.op, true
 	c.frames <- frame
 }
@@ -773,6 +835,7 @@ func (c *Conn) onWrite(r ioResult) {
 		return
 	}
 	c.step(event{kind: abi.EventWriteComplete, op: c.writeOp, meta: u32(uint32(r.n))})
+	c.creditWritten()
 }
 
 // kickRead starts the next read the core asked for, if the reader is idle.

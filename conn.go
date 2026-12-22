@@ -162,6 +162,7 @@ type Channel struct {
 	deliveries chan *Delivery
 	parked     []*sendReq // owner goroutine only: sends waiting for credit or queue room
 	tried      bool       // owner goroutine only: the head was refused during this pump
+	spent      credit     // owner goroutine only: receive window in use, as the core counts it
 }
 
 // Channel returns the channel with the given name, or nil if the Conn did not declare it.

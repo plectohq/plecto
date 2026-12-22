@@ -4,6 +4,11 @@ Plecto is a brokerless peer messaging library. A `Node` manages attached `Peer` 
 channel. The caller supplies and authorizes a `net.Conn` for each attachment. `NodeChannel.TrySend` reports whether
 the message was accepted for sending; acceptance does not mean the peer received it.
 
+The canonical protocol core is `internal/coregen/core.wasm`, built from the C source in `core/reference.c`. The
+JavaScript package loads this Wasm artifact directly. Go uses source generated from the same artifact. These are host
+bindings around one protocol core; the native C runner supports reference replay tests. See
+[`docs/runtime.md`](docs/runtime.md).
+
 See [`examples/controller`](examples/controller) for runnable Node and Peer code, and
 [`docs/wire-0.1.md`](docs/wire-0.1.md) for the experimental wire protocol.
 
